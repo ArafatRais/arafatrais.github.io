@@ -16,7 +16,7 @@
     "react": "19.2.8",
     "react-dom": "19.2.8",
     "three": "^0.187.0",
-    "y-webrtc": "^10.3.0",
+    "trystero": "0.27.0",
     "yjs": "^13.6.32"
   },
   "devDependencies": {

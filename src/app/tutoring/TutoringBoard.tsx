@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import Link from "next/link";
 import type {
   ChangeEvent,
@@ -13,7 +13,8 @@ import type {
   WheelEvent,
 } from "react";
 import type * as Y from "yjs";
-import type { WebrtcProvider as YWebrtcProvider } from "y-webrtc";
+import { createPeerSync } from "./peerSync";
+import type { PeerSync, PeerTransport } from "./peerSync";
 
 type Tool = "select" | "pen" | "highlighter" | "eraser" | "laser" | "text";
 type EraserMode = "standard" | "stroke";
@@ -21,7 +22,6 @@ type LaserMode = "line" | "dot";
 type Role = "tutor" | "student";
 type DocumentKind = "sample" | "blank" | "pdf";
 type ConnectionStatus = "starting" | "pairing" | "connected" | "offline";
-type PeerTransport = "webrtc" | "browser" | "none";
 type StudentViewMode = "follow" | "free";
 
 type Point = {
@@ -148,7 +148,7 @@ type PdfDocument = {
 
 type SyncContext = {
   doc: Y.Doc;
-  provider: YWebrtcProvider;
+  provider: PeerSync;
   session: Y.Map<unknown>;
   annotations: Y.Map<unknown>;
   images: Y.Map<unknown>;
@@ -166,6 +166,9 @@ const SAMPLE_DOCUMENT: OpenDocument = {
 };
 
 const DEFAULT_PAPER = { width: 612, height: 792 };
+const TEXT_SIZE_STEPS = [0.016, 0.019, 0.022, 0.026, 0.031, 0.037, 0.044, 0.052, 0.062];
+const TEXT_SIZE_MIN = TEXT_SIZE_STEPS[0];
+const TEXT_SIZE_MAX = TEXT_SIZE_STEPS[TEXT_SIZE_STEPS.length - 1];
 const PDF_CHUNK_SIZE = 64_000;
 const SESSION_STORAGE_KEY = "arafatrais-tutoring-session-code";
 const PDF_STORAGE_KEY = "arafatrais-tutoring-pdf";
@@ -317,6 +320,31 @@ function createDocumentId() {
 
 function clamp(value: number) {
   return Math.min(1, Math.max(0, value));
+}
+
+function round(value: number) {
+  return Math.round(value * 100000) / 100000;
+}
+
+// Draws a stroke through the midpoints of its samples with quadratic curves,
+// which reads as smooth handwriting instead of a jagged polyline.
+function strokePath(points: Point[]) {
+  if (points.length === 0) return "";
+  const [first] = points;
+  if (points.length === 1) {
+    return `M ${round(first.x)} ${round(first.y)} l 0.0001 0`;
+  }
+  if (points.length === 2) {
+    return `M ${round(first.x)} ${round(first.y)} L ${round(points[1].x)} ${round(points[1].y)}`;
+  }
+  let path = `M ${round(first.x)} ${round(first.y)}`;
+  for (let index = 1; index < points.length - 1; index += 1) {
+    const current = points[index];
+    const next = points[index + 1];
+    path += ` Q ${round(current.x)} ${round(current.y)} ${round((current.x + next.x) / 2)} ${round((current.y + next.y) / 2)}`;
+  }
+  const last = points[points.length - 1];
+  return `${path} L ${round(last.x)} ${round(last.y)}`;
 }
 
 function getAnnotationSegments(annotation: Annotation) {
@@ -679,6 +707,7 @@ export default function TutoringBoard() {
   const [exportName, setExportName] = useState("");
   const [exportCloseAfterSave, setExportCloseAfterSave] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [syncGeneration, setSyncGeneration] = useState(0);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const textEditorRef = useRef<HTMLTextAreaElement>(null);
@@ -715,6 +744,29 @@ export default function TutoringBoard() {
   const studentViewModeRef = useRef<StudentViewMode>("follow");
   const studentCanEditRef = useRef(true);
   const liveStrokeIdRef = useRef("");
+  // The tutor restores the last board from local storage, then copies it into
+  // the shared document once. Until then, an empty shared map must not wipe it.
+  const sharedSeededRef = useRef(false);
+  const gestureSnapshotRef = useRef<BoardSnapshot | null>(null);
+  const editingAtPointerDownRef = useRef(false);
+  const textEditSessionRef = useRef<{
+    id: string;
+    originalText: string;
+    snapshot: BoardSnapshot;
+    created: boolean;
+  } | null>(null);
+  const textDragRef = useRef<{
+    id: string;
+    pointerId: number;
+    mode: "move" | "resize";
+    startX: number;
+    startY: number;
+    pageWidth: number;
+    pageHeight: number;
+    initial: TextBox;
+    snapshot: BoardSnapshot;
+    moved: boolean;
+  } | null>(null);
   const eraserGestureHasHistoryRef = useRef(false);
   const selectionDragRef = useRef<{
     mode: "move" | "lasso";
@@ -738,6 +790,11 @@ export default function TutoringBoard() {
 
   const canEdit = role === "tutor" || studentCanEdit;
   const visibleTool = canEdit ? activeTool : "select";
+  const textOptionsHasSelection =
+    editingTextId !== null ||
+    textBoxes.some((textBox) => selectedIds.includes(textBox.id));
+  const textOptionsVisible =
+    canEdit && (visibleTool === "text" || textOptionsHasSelection);
 
   useEffect(() => {
     roleRef.current = role;
@@ -754,9 +811,40 @@ export default function TutoringBoard() {
 
   useEffect(() => {
     if (!editingTextId) return;
-    const frame = window.requestAnimationFrame(() => textEditorRef.current?.focus());
+    const frame = window.requestAnimationFrame(() => {
+      const editor = textEditorRef.current;
+      if (!editor) return;
+      editor.focus();
+      editor.setSelectionRange(editor.value.length, editor.value.length);
+    });
     return () => window.cancelAnimationFrame(frame);
   }, [editingTextId]);
+
+  // Text boxes grow with their content. Measure the rendered height so hit
+  // testing, selection outlines and PDF export cover every line. Only the
+  // person typing writes the new height to the shared board.
+  useLayoutEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const measured: TextBox[] = [];
+    stage.querySelectorAll<HTMLElement>("[data-text-id]").forEach((element) => {
+      const pageElement = element.closest(".paper-page");
+      if (!(pageElement instanceof HTMLElement) || pageElement.offsetHeight === 0) return;
+      const textBox = textBoxesRef.current.find(
+        (candidate) => candidate.id === element.dataset.textId,
+      );
+      if (!textBox) return;
+      const height = element.offsetHeight / pageElement.offsetHeight;
+      if (Math.abs(height - textBox.height) > 0.002) measured.push({ ...textBox, height });
+    });
+    if (measured.length === 0) return;
+    const byId = new Map(measured.map((textBox) => [textBox.id, textBox]));
+    const next = textBoxesRef.current.map((textBox) => byId.get(textBox.id) ?? textBox);
+    textBoxesRef.current = next;
+    setTextBoxes(next);
+    const editing = editingTextId ? byId.get(editingTextId) : undefined;
+    if (editing) syncContextRef.current?.textBoxes.set(editing.id, editing);
+  }, [activeDocumentId, editingTextId, pdfPagePreviews.length, textBoxes]);
 
   useEffect(() => {
     zoomRef.current = zoom;
@@ -1172,13 +1260,23 @@ export default function TutoringBoard() {
     }
   };
 
-  const pushHistory = useCallback(() => {
-    setHistory((items) => [
-      ...items,
-      { annotations: [...annotations], images: [...images], textBoxes: [...textBoxes] },
-    ]);
-    setFuture([]);
-  }, [annotations, images, textBoxes]);
+  const takeSnapshot = useCallback(
+    (): BoardSnapshot => ({
+      annotations: [...annotationsRef.current],
+      images: [...imagesRef.current],
+      textBoxes: [...textBoxesRef.current],
+    }),
+    [],
+  );
+
+  const pushHistory = useCallback(
+    (snapshot?: BoardSnapshot) => {
+      const entry = snapshot ?? takeSnapshot();
+      setHistory((items) => [...items.slice(-99), entry]);
+      setFuture([]);
+    },
+    [takeSnapshot],
+  );
 
   const replaceSharedContent = useCallback(
     (
@@ -1220,19 +1318,30 @@ export default function TutoringBoard() {
 
   useEffect(() => {
     const context = syncContextRef.current;
-    if (
-      !boardHydrated ||
-      role !== "tutor" ||
-      !context ||
-      (annotations.length === 0 && images.length === 0 && textBoxes.length === 0) ||
-      context.annotations.size > 0 ||
-      context.images.size > 0 ||
-      context.textBoxes.size > 0
-    ) {
+    if (!boardHydrated || role !== "tutor" || !context || sharedSeededRef.current) {
       return;
     }
-    replaceSharedContent(annotations, images, textBoxes);
-  }, [annotations, boardHydrated, images, replaceSharedContent, role, textBoxes]);
+    const sharedIsEmpty =
+      context.annotations.size === 0 &&
+      context.images.size === 0 &&
+      context.textBoxes.size === 0;
+    const localHasContent =
+      annotationsRef.current.length > 0 ||
+      imagesRef.current.length > 0 ||
+      textBoxesRef.current.length > 0;
+    if (sharedIsEmpty && localHasContent) {
+      context.doc.transact(() => {
+        annotationsRef.current.forEach((annotation) =>
+          context.annotations.set(annotation.id, annotation),
+        );
+        imagesRef.current.forEach((image) => context.images.set(image.id, image));
+        textBoxesRef.current.forEach((textBox) =>
+          context.textBoxes.set(textBox.id, textBox),
+        );
+      });
+    }
+    sharedSeededRef.current = true;
+  }, [boardHydrated, role, syncGeneration]);
 
   const syncTutorViewport = useCallback(() => {
     const context = syncContextRef.current;
@@ -1601,21 +1710,24 @@ export default function TutoringBoard() {
 
     const startPeerRoom = async () => {
       try {
-        const [{ Doc }, { WebrtcProvider: Provider }] = await Promise.all([
-          import("yjs"),
-          import("y-webrtc"),
-        ]);
+        const YLib = await import("yjs");
         if (cancelled) return;
 
-        const doc = new Doc();
-        const provider = new Provider(`arafatrais-tutoring-${sessionCode}`, doc, {
-          password: sessionCode,
-          maxConns: 4,
-          // Same-browser previews can sync instantly over BroadcastChannel;
-          // separate devices still use the provider's WebRTC signaling path.
-          filterBcConns: true,
+        const doc = new YLib.Doc();
+        let previousPeerCount = 0;
+        const syncMode = new URLSearchParams(window.location.search).get("sync");
+        const providerPromise = createPeerSync(YLib, doc, {
+          roomCode: sessionCode,
+          useWebrtc: syncMode !== "browser",
+          useBroadcast: syncMode !== "webrtc",
+          onPeers: ({ peers, transport }) => handlePeers(peers, transport),
+          onProblem: (message) => {
+            if (!cancelled) setNotice(message);
+          },
         });
-
+        const provider: PeerSync = {
+          destroy: () => void providerPromise.then((sync) => sync.destroy()),
+        };
         const syncContext: SyncContext = {
           doc,
           provider,
@@ -1629,6 +1741,7 @@ export default function TutoringBoard() {
         };
         context = syncContext;
         syncContextRef.current = syncContext;
+        sharedSeededRef.current = false;
         setConnectionStatus("pairing");
         if (roleRef.current === "tutor") syncTutorViewport();
 
@@ -1641,11 +1754,13 @@ export default function TutoringBoard() {
             .sort((left, right) => left.id.localeCompare(right.id));
           if (
             roleRef.current === "tutor" &&
+            !sharedSeededRef.current &&
             next.length === 0 &&
             annotationsRef.current.length > 0
           ) {
             return;
           }
+          annotationsRef.current = next;
           setAnnotations(next);
         };
 
@@ -1664,11 +1779,13 @@ export default function TutoringBoard() {
             .sort((left, right) => left.id.localeCompare(right.id));
           if (
             roleRef.current === "tutor" &&
+            !sharedSeededRef.current &&
             next.length === 0 &&
             imagesRef.current.length > 0
           ) {
             return;
           }
+          imagesRef.current = next;
           setImages(next);
         };
 
@@ -1687,11 +1804,13 @@ export default function TutoringBoard() {
             .sort((left, right) => left.id.localeCompare(right.id));
           if (
             roleRef.current === "tutor" &&
+            !sharedSeededRef.current &&
             next.length === 0 &&
             textBoxesRef.current.length > 0
           ) {
             return;
           }
+          textBoxesRef.current = next;
           setTextBoxes(next);
         };
 
@@ -1877,36 +1996,26 @@ export default function TutoringBoard() {
           void loadPdfFile(file, false, documentId);
         };
 
-        const handleStatus = (payload: unknown) => {
-          const connected =
-            typeof payload === "object" &&
-            payload !== null &&
-            "connected" in payload &&
-            Boolean(payload.connected);
-          setConnectionStatus(connected ? "pairing" : "offline");
-        };
-
-        const handlePeers = (payload: unknown) => {
-          if (!payload || typeof payload !== "object") return;
-          const peers = payload as {
-            webrtcPeers?: string[];
-            bcPeers?: string[];
-          };
-          const totalPeers = new Set([
-            ...(peers.webrtcPeers ?? []),
-            ...(peers.bcPeers ?? []),
-          ]).size;
+        function handlePeers(totalPeers: number, transport: PeerTransport) {
+          if (cancelled) return;
           setPeerCount(totalPeers);
-          setPeerTransport(
-            (peers.webrtcPeers?.length ?? 0) > 0
-              ? "webrtc"
-              : (peers.bcPeers?.length ?? 0) > 0
-                ? "browser"
-                : "none",
-          );
+          setPeerTransport(transport);
           setConnectionStatus(totalPeers > 0 ? "connected" : "pairing");
-          if (totalPeers > 0) setNotice("Student connected. Changes are syncing live.");
-        };
+          if (totalPeers > 0 && previousPeerCount === 0) {
+            setNotice(
+              roleRef.current === "tutor"
+                ? "Student connected. Changes are syncing live."
+                : "Connected to your tutor. Changes are syncing live.",
+            );
+          } else if (totalPeers === 0 && previousPeerCount > 0) {
+            setNotice(
+              roleRef.current === "tutor"
+                ? "Student disconnected. Your board is still saved here."
+                : "Lost the connection to your tutor. Reconnecting…",
+            );
+          }
+          previousPeerCount = totalPeers;
+        }
 
         if (roleRef.current === "tutor") {
           if (!syncContext.session.has("viewMode")) {
@@ -1924,8 +2033,6 @@ export default function TutoringBoard() {
         syncContext.session.observe(readSession);
         syncContext.pdfMeta.observe(readPdf);
         syncContext.pdfChunks.observe(readPdf);
-        provider.on("status", handleStatus);
-        provider.on("peers", handlePeers);
         readAnnotations();
         readImages();
         readTextBoxes();
@@ -1949,6 +2056,7 @@ export default function TutoringBoard() {
           syncContext.session.set("documentId", pendingBlankDocumentRef.current);
           syncContext.session.set("documentKind", "blank");
         }
+        setSyncGeneration((generation) => generation + 1);
       } catch {
         if (!cancelled) {
           setConnectionStatus("offline");
@@ -2186,6 +2294,7 @@ export default function TutoringBoard() {
     const bounds = getSelectionBounds(targetPage);
     if (!bounds) return;
     const point = pointFromClient(event, svg);
+    gestureSnapshotRef.current = takeSnapshot();
     resizeRef.current = {
       start: point,
       current: point,
@@ -2325,83 +2434,250 @@ export default function TutoringBoard() {
     replaceSharedContent(nextAnnotations, images);
   };
 
-  const updateTextBox = (textBoxId: string, value: string) => {
-    const nextTextBoxes = textBoxes.map((textBox) =>
-      textBox.id === textBoxId ? { ...textBox, text: value } : textBox,
-    );
+  const setTextBoxesNow = (nextTextBoxes: TextBox[]) => {
+    textBoxesRef.current = nextTextBoxes;
     setTextBoxes(nextTextBoxes);
-    const nextTextBox = nextTextBoxes.find((textBox) => textBox.id === textBoxId);
-    if (nextTextBox) syncContextRef.current?.textBoxes.set(textBoxId, nextTextBox);
+  };
+
+  const writeTextBox = (textBox: TextBox) => {
+    setTextBoxesNow(
+      textBoxesRef.current.some((candidate) => candidate.id === textBox.id)
+        ? textBoxesRef.current.map((candidate) =>
+            candidate.id === textBox.id ? textBox : candidate,
+          )
+        : [...textBoxesRef.current, textBox],
+    );
+    syncContextRef.current?.textBoxes.set(textBox.id, textBox);
+  };
+
+  const beginTextEditing = (textBox: TextBox, created = false, snapshot?: BoardSnapshot) => {
+    if (!canEdit) return;
+    textEditSessionRef.current = {
+      id: textBox.id,
+      originalText: textBox.text,
+      snapshot: snapshot ?? takeSnapshot(),
+      created,
+    };
+    setInkColor(textBox.color);
+    setTextFontSize(textBox.fontSize);
+    setSelectedIds([textBox.id]);
+    setEditingTextId(textBox.id);
+  };
+
+  const updateTextBox = (textBoxId: string, value: string) => {
+    const textBox = textBoxesRef.current.find((candidate) => candidate.id === textBoxId);
+    if (!textBox) return;
+    writeTextBox({ ...textBox, text: value });
   };
 
   const finishTextEditing = (textBoxId: string) => {
-    const textBox = textBoxes.find((candidate) => candidate.id === textBoxId);
-    if (textBox && !textBox.text.trim()) {
-      const nextTextBoxes = textBoxes.filter((candidate) => candidate.id !== textBoxId);
-      setTextBoxes(nextTextBoxes);
-      replaceSharedContent(annotations, images, nextTextBoxes);
-      setSelectedIds([]);
+    const session = textEditSessionRef.current;
+    textEditSessionRef.current = null;
+    setEditingTextId((current) => (current === textBoxId ? null : current));
+    const textBox = textBoxesRef.current.find((candidate) => candidate.id === textBoxId);
+    if (!textBox) return;
+
+    if (!textBox.text.trim()) {
+      const nextTextBoxes = textBoxesRef.current.filter(
+        (candidate) => candidate.id !== textBoxId,
+      );
+      setTextBoxesNow(nextTextBoxes);
+      syncContextRef.current?.textBoxes.delete(textBoxId);
+      setSelectedIds((ids) => ids.filter((id) => id !== textBoxId));
+      // An empty box that was never filled in should leave no undo step.
+      if (session && !session.created && session.originalText.trim()) {
+        pushHistory(session.snapshot);
+      }
+      return;
     }
-    setEditingTextId(null);
+
+    if (session && session.id === textBoxId && session.originalText !== textBox.text) {
+      pushHistory(session.snapshot);
+    }
   };
 
   const updateSelectedTextBoxes = (updates: Partial<Pick<TextBox, "color" | "fontSize">>) => {
-    const selectedTextBoxIds = new Set(
-      textBoxes
-        .filter((textBox) => selectedIds.includes(textBox.id))
+    const targetIds = new Set(
+      textBoxesRef.current
+        .filter(
+          (textBox) => selectedIds.includes(textBox.id) || textBox.id === editingTextId,
+        )
         .map((textBox) => textBox.id),
     );
-    if (selectedTextBoxIds.size === 0) return;
-    const nextTextBoxes = textBoxes.map((textBox) =>
-      selectedTextBoxIds.has(textBox.id) ? { ...textBox, ...updates } : textBox,
+    if (targetIds.size === 0) return;
+    if (!editingTextId) pushHistory();
+    const nextTextBoxes = textBoxesRef.current.map((textBox) =>
+      targetIds.has(textBox.id) ? { ...textBox, ...updates } : textBox,
     );
-    setTextBoxes(nextTextBoxes);
-    replaceSharedContent(annotations, images, nextTextBoxes);
+    setTextBoxesNow(nextTextBoxes);
+    const context = syncContextRef.current;
+    context?.doc.transact(() => {
+      nextTextBoxes
+        .filter((textBox) => targetIds.has(textBox.id))
+        .forEach((textBox) => context.textBoxes.set(textBox.id, textBox));
+    });
+  };
+
+  const changeTextSize = (direction: 1 | -1) => {
+    const next =
+      direction > 0
+        ? TEXT_SIZE_STEPS.find((size) => size > textFontSize + 0.0005) ?? TEXT_SIZE_MAX
+        : [...TEXT_SIZE_STEPS].reverse().find((size) => size < textFontSize - 0.0005) ??
+          TEXT_SIZE_MIN;
+    setTextFontSize(next);
+    updateSelectedTextBoxes({ fontSize: next });
+  };
+
+  const deleteTextBox = (textBoxId: string) => {
+    const textBox = textBoxesRef.current.find((candidate) => candidate.id === textBoxId);
+    if (!textBox) return;
+    pushHistory(textEditSessionRef.current?.snapshot);
+    textEditSessionRef.current = null;
+    setEditingTextId(null);
+    setTextBoxesNow(textBoxesRef.current.filter((candidate) => candidate.id !== textBoxId));
+    syncContextRef.current?.textBoxes.delete(textBoxId);
+    setSelectedIds((ids) => ids.filter((id) => id !== textBoxId));
   };
 
   const handleTextPlacement = (event: ReactMouseEvent<SVGSVGElement>) => {
     if (!canEdit || activeTool !== "text") return;
+    if (editingAtPointerDownRef.current) {
+      // The first click away from a text box only finishes editing it.
+      editingAtPointerDownRef.current = false;
+      setSelectedIds([]);
+      return;
+    }
     const point = pointFromClient(event, event.currentTarget);
     const targetPage = Number(event.currentTarget.dataset.page) || pageNumber;
     setPageNumber(targetPage);
     activePointerPageRef.current = targetPage;
 
-    const existingTextBox = textBoxes.find(
-      (textBox) =>
-        textBox.documentId === activeDocumentId &&
-        textBox.page === targetPage &&
-        point.x >= textBox.x &&
-        point.x <= textBox.x + textBox.width &&
-        point.y >= textBox.y &&
-        point.y <= textBox.y + textBox.height,
-    );
+    const existingTextBox = [...textBoxesRef.current]
+      .reverse()
+      .find(
+        (textBox) =>
+          textBox.documentId === activeDocumentId &&
+          textBox.page === targetPage &&
+          point.x >= textBox.x &&
+          point.x <= textBox.x + textBox.width &&
+          point.y >= textBox.y &&
+          point.y <= textBox.y + textBox.height,
+      );
     if (existingTextBox) {
-      setInkColor(existingTextBox.color);
-      setTextFontSize(existingTextBox.fontSize);
-      setSelectedIds([existingTextBox.id]);
-      setEditingTextId(existingTextBox.id);
+      beginTextEditing(existingTextBox);
       return;
     }
 
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const pageAspect = bounds.width / Math.max(bounds.height, 1);
+    // Font size is stored relative to page width; convert one line to a
+    // fraction of page height so the caret lands on the click point.
+    const lineHeight = textFontSize * 1.25 * pageAspect;
+    const width = Math.min(0.42, Math.max(0.16, 0.98 - point.x));
     const textBox: TextBox = {
       id: createTextBoxId(),
       documentId: activeDocumentId,
       page: targetPage,
       text: "",
-      x: Math.min(0.72, point.x),
-      y: Math.min(0.88, point.y),
-      width: 0.28,
-      height: 0.12,
+      x: Math.max(0.005, Math.min(point.x - 0.01, 1 - width - 0.005)),
+      y: Math.max(0.005, Math.min(point.y - lineHeight * 0.55, 0.97 - lineHeight)),
+      width,
+      height: lineHeight + 0.012,
       color: inkColor,
       fontSize: textFontSize,
       author: role,
     };
-    pushHistory();
-    const nextTextBoxes = [...textBoxes, textBox];
-    setTextBoxes(nextTextBoxes);
-    syncContextRef.current?.textBoxes.set(textBox.id, textBox);
+    const snapshot = takeSnapshot();
+    writeTextBox(textBox);
+    beginTextEditing(textBox, true, snapshot);
+  };
+
+  const handleAnnotationDoubleClick = (event: ReactMouseEvent<SVGSVGElement>) => {
+    if (!canEdit || activeTool !== "select") return;
+    const point = pointFromClient(event, event.currentTarget);
+    const targetPage = Number(event.currentTarget.dataset.page) || pageNumber;
+    const textBox = [...textBoxesRef.current]
+      .reverse()
+      .find(
+        (candidate) =>
+          candidate.documentId === activeDocumentId &&
+          candidate.page === targetPage &&
+          point.x >= candidate.x &&
+          point.x <= candidate.x + candidate.width &&
+          point.y >= candidate.y &&
+          point.y <= candidate.y + candidate.height,
+      );
+    if (textBox) beginTextEditing(textBox);
+  };
+
+  const handleTextBoxPointerDown = (
+    event: PointerEvent<HTMLElement>,
+    textBox: TextBox,
+    mode: "move" | "resize",
+  ) => {
+    if (!canEdit || event.button !== 0) return;
+    if (event.pointerType === "touch" && touchGestureRef.current) return;
+    event.stopPropagation();
+    event.preventDefault();
+    const pageElement = event.currentTarget.closest(".paper-page");
+    if (!(pageElement instanceof HTMLElement)) return;
+    const bounds = pageElement.getBoundingClientRect();
+    event.currentTarget.setPointerCapture(event.pointerId);
     setSelectedIds([textBox.id]);
-    setEditingTextId(textBox.id);
+    textDragRef.current = {
+      id: textBox.id,
+      pointerId: event.pointerId,
+      mode,
+      startX: event.clientX,
+      startY: event.clientY,
+      pageWidth: bounds.width,
+      pageHeight: bounds.height,
+      initial: textBox,
+      snapshot: textEditSessionRef.current?.snapshot ?? takeSnapshot(),
+      moved: false,
+    };
+  };
+
+  const handleTextBoxPointerMove = (event: PointerEvent<HTMLElement>) => {
+    const drag = textDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.stopPropagation();
+    const deltaX = event.clientX - drag.startX;
+    const deltaY = event.clientY - drag.startY;
+    if (!drag.moved && Math.hypot(deltaX, deltaY) < 4) return;
+    drag.moved = true;
+    const { initial } = drag;
+    if (drag.mode === "resize") {
+      const width = Math.min(
+        1 - initial.x,
+        Math.max(0.06, initial.width + deltaX / drag.pageWidth),
+      );
+      writeTextBox({ ...initial, width });
+      return;
+    }
+    writeTextBox({
+      ...initial,
+      x: Math.min(1 - initial.width, Math.max(0, initial.x + deltaX / drag.pageWidth)),
+      y: Math.min(1 - Math.min(initial.height, 0.05), Math.max(0, initial.y + deltaY / drag.pageHeight)),
+    });
+  };
+
+  const handleTextBoxPointerUp = (event: PointerEvent<HTMLElement>) => {
+    const drag = textDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.stopPropagation();
+    textDragRef.current = null;
+    if (drag.moved) {
+      if (editingTextId !== drag.id) pushHistory(drag.snapshot);
+      if (editingTextId === drag.id) {
+        window.requestAnimationFrame(() => textEditorRef.current?.focus());
+      }
+      return;
+    }
+    if (drag.mode === "move" && editingTextId !== drag.id) {
+      const textBox = textBoxesRef.current.find((candidate) => candidate.id === drag.id);
+      if (textBox) beginTextEditing(textBox);
+    }
   };
 
   const handlePointerDown = (event: PointerEvent<SVGSVGElement>) => {
@@ -2412,7 +2688,10 @@ export default function TutoringBoard() {
     activePointerPageRef.current = targetPage;
     setPageNumber(targetPage);
 
-    if (activeTool === "text") return;
+    if (activeTool === "text") {
+      editingAtPointerDownRef.current = editingTextId !== null;
+      return;
+    }
 
     event.currentTarget.setPointerCapture(event.pointerId);
 
@@ -2454,6 +2733,7 @@ export default function TutoringBoard() {
               ? [selectedId]
               : selectedIds;
       setSelectedIds(nextSelection);
+      gestureSnapshotRef.current = takeSnapshot();
       selectionDragRef.current = {
         mode: "move",
         page: targetPage,
@@ -2636,7 +2916,22 @@ export default function TutoringBoard() {
       return;
     }
     if (currentStrokeRef.current.length === 0) return;
-    const nextPoints = [...currentStrokeRef.current, point];
+    const svg = event.currentTarget;
+    const samples =
+      typeof event.nativeEvent.getCoalescedEvents === "function"
+        ? event.nativeEvent.getCoalescedEvents()
+        : [];
+    const incoming = (samples.length > 0 ? samples : [event]).map((sample) =>
+      pointFromClient(sample, svg),
+    );
+    const nextPoints = [...currentStrokeRef.current];
+    incoming.forEach((candidate) => {
+      const previous = nextPoints[nextPoints.length - 1];
+      if (!previous || pointDistance(previous, candidate) > 0.0006) {
+        nextPoints.push(candidate);
+      }
+    });
+    if (nextPoints.length === currentStrokeRef.current.length) return;
     currentStrokeRef.current = nextPoints;
     setActiveStroke(nextPoints);
     updateLiveStroke(nextPoints);
@@ -2682,10 +2977,11 @@ export default function TutoringBoard() {
               )
             : textBox,
         );
-        pushHistory();
+        pushHistory(gestureSnapshotRef.current ?? undefined);
+        gestureSnapshotRef.current = null;
         setAnnotations(nextAnnotations);
         setImages(nextImages);
-        setTextBoxes(nextTextBoxes);
+        setTextBoxesNow(nextTextBoxes);
         replaceSharedContent(nextAnnotations, nextImages, nextTextBoxes);
         resizeRef.current = null;
         return;
@@ -2770,12 +3066,13 @@ export default function TutoringBoard() {
               )
             : textBox,
         );
-        pushHistory();
+        pushHistory(gestureSnapshotRef.current ?? undefined);
         setAnnotations(nextAnnotations);
         setImages(nextImages);
-        setTextBoxes(nextTextBoxes);
+        setTextBoxesNow(nextTextBoxes);
         replaceSharedContent(nextAnnotations, nextImages, nextTextBoxes);
       }
+      gestureSnapshotRef.current = null;
       selectionDragRef.current = null;
       return;
     }
@@ -2841,7 +3138,7 @@ export default function TutoringBoard() {
     setFuture((items) => [...items, current]);
     setAnnotations(previous.annotations);
     setImages(previous.images);
-    setTextBoxes(previous.textBoxes);
+    setTextBoxesNow(previous.textBoxes);
     setHistory((items) => items.slice(0, -1));
     replaceSharedContent(previous.annotations, previous.images, previous.textBoxes);
   };
@@ -2854,7 +3151,7 @@ export default function TutoringBoard() {
     setHistory((items) => [...items, current]);
     setAnnotations(next.annotations);
     setImages(next.images);
-    setTextBoxes(next.textBoxes);
+    setTextBoxesNow(next.textBoxes);
     setFuture((items) => items.slice(0, -1));
     replaceSharedContent(next.annotations, next.images, next.textBoxes);
   };
@@ -2886,7 +3183,7 @@ export default function TutoringBoard() {
     pushHistory();
     setAnnotations(nextAnnotations);
     setImages(nextImages);
-    setTextBoxes(nextTextBoxes);
+    setTextBoxesNow(nextTextBoxes);
     replaceSharedContent(nextAnnotations, nextImages, nextTextBoxes);
     setNotice(`Ink, images, and text cleared from page ${pageNumber}.`);
   };
@@ -2901,7 +3198,7 @@ export default function TutoringBoard() {
     pushHistory();
     setAnnotations(nextAnnotations);
     setImages(nextImages);
-    setTextBoxes(nextTextBoxes);
+    setTextBoxesNow(nextTextBoxes);
     setSelectedIds([]);
     replaceSharedContent(nextAnnotations, nextImages, nextTextBoxes);
     setNotice("Selected content deleted.");
@@ -3062,8 +3359,11 @@ export default function TutoringBoard() {
       pageTextBoxes.forEach((textBox) => {
         const fontSize = Math.max(8, textBox.fontSize * width);
         const lineHeight = fontSize * 1.25;
-        const maxWidth = textBox.width * width;
-        const maxHeight = textBox.height * height;
+        // Mirror the on-screen box: padding is 0.5% / 0.8% of page width.
+        const paddingX = 0.008 * width;
+        const paddingY = 0.005 * width;
+        const maxWidth = textBox.width * width - paddingX * 2;
+        const maxHeight = textBox.height * height + lineHeight;
         const lines: string[] = [];
         context.save();
         context.font = `${fontSize}px Arial, sans-serif`;
@@ -3082,14 +3382,12 @@ export default function TutoringBoard() {
           });
           if (line) lines.push(line);
         });
-        context.beginPath();
-        context.rect(textBox.x * width, textBox.y * height, maxWidth, maxHeight);
-        context.clip();
         context.fillStyle = textBox.color;
+        context.textBaseline = "middle";
         lines.forEach((line, index) => {
-          const y = textBox.y * height + index * lineHeight;
-          if (y + lineHeight <= textBox.y * height + maxHeight) {
-            context.fillText(line, textBox.x * width, y);
+          const top = textBox.y * height + paddingY + index * lineHeight;
+          if (top <= textBox.y * height + maxHeight) {
+            context.fillText(line, textBox.x * width + paddingX, top + lineHeight / 2);
           }
         });
         context.restore();
@@ -3280,7 +3578,7 @@ export default function TutoringBoard() {
     setOpenDocuments(nextDocuments);
     setAnnotations(nextAnnotations);
     setImages(nextImages);
-    setTextBoxes(nextTextBoxes);
+    setTextBoxesNow(nextTextBoxes);
     setHistory([]);
     setFuture([]);
     const isClosingActivePdf =
@@ -3814,31 +4112,44 @@ export default function TutoringBoard() {
                   </button>
                 </div>
               ) : null}
-              {visibleTool === "select" ? (
+              {visibleTool === "select" && !textOptionsVisible ? (
                 <span className="toolbar-hint">
-                  {selectedIds.length > 0 ? "Selected · drag to move" : "Tap ink or a photo to select"}
+                  {selectedIds.length > 0
+                    ? "Selected · drag to move"
+                    : "Tap ink, text or a photo to select · double-click text to edit"}
                 </span>
               ) : null}
-              {visibleTool === "text" ? (
-                <label className="toolbar-range" title="Text font size">
-                  <span>Text size</span>
-                  <input
-                    className="toolbar-slider"
-                    type="range"
-                    min="0.012"
-                    max="0.06"
-                    step="0.002"
-                    value={textFontSize}
-                    onChange={(event) => {
-                      const nextFontSize = Number(event.target.value);
-                      setTextFontSize(nextFontSize);
-                      updateSelectedTextBoxes({ fontSize: nextFontSize });
-                    }}
-                    disabled={!canEdit}
-                  />
-                </label>
+              {textOptionsVisible ? (
+                <div className="text-size-control" role="group" aria-label="Text size">
+                  <button
+                    type="button"
+                    aria-label="Smaller text"
+                    title="Smaller text"
+                    disabled={!canEdit || textFontSize <= TEXT_SIZE_MIN}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => changeTextSize(-1)}
+                  >
+                    A<span aria-hidden="true">−</span>
+                  </button>
+                  <span className="mono" aria-live="polite">
+                    {Math.round(textFontSize * 612)}pt
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Larger text"
+                    title="Larger text"
+                    disabled={!canEdit || textFontSize >= TEXT_SIZE_MAX}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => changeTextSize(1)}
+                  >
+                    A<span aria-hidden="true">+</span>
+                  </button>
+                </div>
               ) : null}
-              {visibleTool === "pen" || visibleTool === "highlighter" || visibleTool === "text" ? (
+              {visibleTool === "text" && !textOptionsHasSelection ? (
+                <span className="toolbar-hint">Click the page to add text</span>
+              ) : null}
+              {visibleTool === "pen" || visibleTool === "highlighter" || textOptionsVisible ? (
                 <div className="ink-options" aria-label="Ink colour">
                   {["#111111", "#0e8a5c", "#386b8c", "#d34e4e", "#d69a2d", "#242826"].map((color) => (
                     <button
@@ -3848,9 +4159,10 @@ export default function TutoringBoard() {
                       aria-label={`Use ${color} ink`}
                       aria-pressed={inkColor === color}
                       disabled={!canEdit}
+                      onMouseDown={(event) => event.preventDefault()}
                       onClick={() => {
                         setInkColor(color);
-                        if (activeTool === "text") updateSelectedTextBoxes({ color });
+                        if (textOptionsVisible) updateSelectedTextBoxes({ color });
                       }}
                       style={{ "--ink-color": color } as CSSProperties}
                     />
@@ -3993,45 +4305,108 @@ export default function TutoringBoard() {
                       <div className="blank-page" aria-label="Blank notes page" />
                     ) : null}
 
-                    {pageTextBoxes.map((textBox) => (
-                      <div
-                        key={textBox.id}
-                        className={`page-text ${selectedIds.includes(textBox.id) ? "page-text--selected" : ""} ${activeTool === "text" || editingTextId === textBox.id ? "page-text--interactive" : ""}`}
-                        style={{
-                          color: textBox.color,
-                          left: `${textBox.x * 100}%`,
-                          top: `${textBox.y * 100}%`,
-                          width: `${textBox.width * 100}%`,
-                          height: `${textBox.height * 100}%`,
-                          fontSize: `${textBox.fontSize * 100}cqw`,
-                          pointerEvents:
-                            activeTool === "text" || editingTextId === textBox.id
-                              ? "auto"
-                              : "none",
-                        }}
-                        onPointerDown={(event) => {
-                          if (activeTool === "text") {
-                            event.stopPropagation();
-                            setSelectedIds([textBox.id]);
-                            setEditingTextId(textBox.id);
-                          }
-                        }}
-                      >
-                        {editingTextId === textBox.id ? (
-                          <textarea
-                            ref={textEditorRef}
-                            value={textBox.text}
-                            onChange={(event) => updateTextBox(textBox.id, event.target.value)}
-                            onBlur={() => finishTextEditing(textBox.id)}
-                            placeholder="Type here…"
-                            aria-label="Text annotation"
-                            autoFocus
-                          />
-                        ) : (
-                          textBox.text
-                        )}
-                      </div>
-                    ))}
+                    {pageTextBoxes.map((textBox) => {
+                      const isEditing = editingTextId === textBox.id;
+                      const isSelected = selectedIds.includes(textBox.id);
+                      const isInteractive = canEdit && (activeTool === "text" || isEditing);
+                      return (
+                        <div
+                          key={textBox.id}
+                          data-text-id={textBox.id}
+                          className={`page-text ${isSelected || isEditing ? "page-text--selected" : ""} ${isInteractive ? "page-text--interactive" : ""} ${isEditing ? "page-text--editing" : ""} ${!textBox.text && !isEditing ? "page-text--empty" : ""}`}
+                          style={{
+                            color: textBox.color,
+                            left: `${textBox.x * 100}%`,
+                            top: `${textBox.y * 100}%`,
+                            width: `${textBox.width * 100}%`,
+                            fontSize: `${textBox.fontSize * 100}cqw`,
+                            pointerEvents: isInteractive ? "auto" : "none",
+                          }}
+                          title={isInteractive && !isEditing ? "Click to edit · drag to move" : undefined}
+                          onPointerDown={(event) => {
+                            if (isEditing) return;
+                            handleTextBoxPointerDown(event, textBox, "move");
+                          }}
+                          onPointerMove={handleTextBoxPointerMove}
+                          onPointerUp={handleTextBoxPointerUp}
+                          onPointerCancel={handleTextBoxPointerUp}
+                          onClick={(event) => event.stopPropagation()}
+                        >
+                          {isEditing ? (
+                            <div className="page-text__editor" data-value={textBox.text}>
+                              <textarea
+                                ref={textEditorRef}
+                                value={textBox.text}
+                                rows={1}
+                                spellCheck
+                                onChange={(event) => updateTextBox(textBox.id, event.target.value)}
+                                onBlur={() => finishTextEditing(textBox.id)}
+                                onPointerDown={(event) => event.stopPropagation()}
+                                onKeyDown={(event) => {
+                                  if (
+                                    event.key === "Escape" ||
+                                    (event.key === "Enter" && (event.metaKey || event.ctrlKey))
+                                  ) {
+                                    event.preventDefault();
+                                    event.currentTarget.blur();
+                                  }
+                                }}
+                                placeholder="Type here…"
+                                aria-label="Text annotation"
+                              />
+                            </div>
+                          ) : (
+                            <div className="page-text__content">{textBox.text}</div>
+                          )}
+                          {isInteractive && (isSelected || isEditing) ? (
+                            <>
+                              <span
+                                className="page-text__grip"
+                                role="button"
+                                aria-label="Drag to move text"
+                                title="Drag to move"
+                                onPointerDown={(event) => handleTextBoxPointerDown(event, textBox, "move")}
+                                onPointerMove={handleTextBoxPointerMove}
+                                onPointerUp={handleTextBoxPointerUp}
+                                onPointerCancel={handleTextBoxPointerUp}
+                              >
+                                <svg viewBox="0 0 10 16" aria-hidden="true">
+                                  <circle cx="3" cy="3" r="1.3" /><circle cx="7" cy="3" r="1.3" />
+                                  <circle cx="3" cy="8" r="1.3" /><circle cx="7" cy="8" r="1.3" />
+                                  <circle cx="3" cy="13" r="1.3" /><circle cx="7" cy="13" r="1.3" />
+                                </svg>
+                              </span>
+                              <span
+                                className="page-text__resize"
+                                role="button"
+                                aria-label="Drag to change text width"
+                                title="Drag to change width"
+                                onPointerDown={(event) => handleTextBoxPointerDown(event, textBox, "resize")}
+                                onPointerMove={handleTextBoxPointerMove}
+                                onPointerUp={handleTextBoxPointerUp}
+                                onPointerCancel={handleTextBoxPointerUp}
+                              />
+                              <button
+                                className="page-text__delete"
+                                type="button"
+                                aria-label="Delete text"
+                                title="Delete text"
+                                onPointerDown={(event) => {
+                                  event.stopPropagation();
+                                  event.preventDefault();
+                                }}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  deleteTextBox(textBox.id);
+                                }}
+                              >
+                                <Icon name="x" />
+                              </button>
+                            </>
+                          ) : null}
+                        </div>
+                      );
+                    })}
 
                     {pageImages.map((image) => (
                       // These images are local clipboard data URLs; next/image cannot optimize them.
@@ -4063,6 +4438,7 @@ export default function TutoringBoard() {
                       onPointerCancel={handlePointerUp}
                       onPointerLeave={handlePointerLeave}
                       onClick={handleTextPlacement}
+                      onDoubleClick={handleAnnotationDoubleClick}
                       aria-label={`Annotation layer for page ${page.page}`}
                     >
                       {pageAnnotations.map((annotation) => (
@@ -4082,9 +4458,9 @@ export default function TutoringBoard() {
                               ))
                             : null}
                           {getAnnotationSegments(annotation).map((segment, index) => (
-                            <polyline
+                            <path
                               key={`${annotation.id}-${index}`}
-                              points={segment.map((point) => `${point.x},${point.y}`).join(" ")}
+                              d={strokePath(segment)}
                               fill="none"
                               stroke={annotation.color}
                               strokeLinecap="round"
@@ -4098,9 +4474,9 @@ export default function TutoringBoard() {
                       {pageLiveStrokes
                         .filter((stroke) => stroke.id !== activeStrokeId && stroke.kind !== "laser")
                         .map((stroke) => (
-                          <polyline
+                          <path
                             key={`live-${stroke.id}`}
-                            points={stroke.points.map((point) => `${point.x},${point.y}`).join(" ")}
+                            d={strokePath(stroke.points)}
                             fill="none"
                             stroke={stroke.color}
                             strokeLinecap="round"
@@ -4132,8 +4508,8 @@ export default function TutoringBoard() {
                           );
                         })}
                       {activeStroke && page.page === activeStrokePage ? (
-                        <polyline
-                          points={activeStroke.map((point) => `${point.x},${point.y}`).join(" ")}
+                        <path
+                          d={strokePath(activeStroke)}
                           fill="none"
                           stroke={inkColor}
                           strokeLinecap="round"

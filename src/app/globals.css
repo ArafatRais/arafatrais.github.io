@@ -1286,45 +1286,202 @@ label:focus-within {
 
 .page-text {
   border: 1px solid transparent;
+  border-radius: 2px;
   font-family: Arial, Helvetica, sans-serif;
   line-height: 1.25;
-  min-height: 0.05%;
-  overflow: hidden;
   padding: 0.5% 0.8%;
   position: absolute;
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
   z-index: 1;
 }
 
+.page-text--interactive {
+  cursor: move;
+  z-index: 3;
+}
+
+.page-text--interactive:not(.page-text--selected):hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  border-style: dashed;
+}
+
 .page-text--selected {
-  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
   border-color: var(--accent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
 }
 
-.page-text--interactive {
-  z-index: 3;
+.page-text--editing {
+  background: rgba(255, 255, 255, 0.72);
+  cursor: text;
+}
+
+.page-text__content {
+  min-height: 1.25em;
+}
+
+/* Grid trick: an invisible copy of the text sizes the textarea to fit. */
+.page-text__editor {
+  display: grid;
+}
+
+.page-text__editor::after {
+  content: attr(data-value) " ";
+  grid-area: 1 / 1;
+  visibility: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .page-text textarea {
   background: transparent;
   border: 0;
   color: inherit;
+  cursor: text;
   display: block;
   font: inherit;
-  height: 100%;
+  grid-area: 1 / 1;
   line-height: inherit;
+  min-height: 1.25em;
   outline: 0;
   overflow: hidden;
+  overflow-wrap: anywhere;
   padding: 0;
   resize: none;
+  white-space: pre-wrap;
   width: 100%;
 }
 
 .page-text textarea::placeholder {
   color: currentColor;
-  opacity: 0.5;
+  opacity: 0.45;
+}
+
+.page-text__grip,
+.page-text__resize,
+.page-text__delete {
+  position: absolute;
+  touch-action: none;
+}
+
+.page-text__grip {
+  align-items: center;
+  background: var(--accent);
+  border-radius: 4px 0 0 4px;
+  color: #fff;
+  cursor: grab;
+  display: flex;
+  height: 26px;
+  justify-content: center;
+  left: -19px;
+  top: -1px;
+  width: 18px;
+}
+
+.page-text__grip:active {
+  cursor: grabbing;
+}
+
+.page-text__grip svg {
+  fill: currentColor;
+  height: 14px;
+  width: 9px;
+}
+
+.page-text__resize {
+  background: #fff;
+  border: 1.5px solid var(--accent);
+  border-radius: 3px;
+  cursor: ew-resize;
+  height: 18px;
+  right: -6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 10px;
+}
+
+.page-text__delete {
+  align-items: center;
+  background: #fff;
+  border: 1px solid color-mix(in srgb, var(--accent) 60%, #ccc);
+  border-radius: 999px;
+  color: #b33a3a;
+  cursor: pointer;
+  display: flex;
+  height: 20px;
+  justify-content: center;
+  padding: 0;
+  right: -10px;
+  top: -10px;
+  width: 20px;
+}
+
+.page-text__delete svg {
+  height: 12px;
+  width: 12px;
+}
+
+.page-text__delete:hover {
+  background: #b33a3a;
+  color: #fff;
+}
+
+@media (pointer: coarse) {
+  .page-text__grip {
+    height: 34px;
+    left: -27px;
+    width: 26px;
+  }
+
+  .page-text__resize {
+    height: 28px;
+    right: -9px;
+    width: 16px;
+  }
+
+  .page-text__delete {
+    height: 28px;
+    right: -14px;
+    top: -14px;
+    width: 28px;
+  }
+}
+
+.text-size-control {
+  align-items: center;
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.14));
+  border-radius: 8px;
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+}
+
+.text-size-control button {
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  color: inherit;
+  cursor: pointer;
+  font-size: 0.8rem;
+  font-weight: 600;
+  min-width: 30px;
+  padding: 4px 6px;
+}
+
+.text-size-control button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.text-size-control button:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+
+.text-size-control .mono {
+  font-size: 0.72rem;
+  min-width: 34px;
+  text-align: center;
 }
 
 .paper {
