@@ -24,6 +24,18 @@ export type PeerSyncStatus = {
 
 export type PeerSync = {
   destroy: () => void;
+  /** Ephemeral state (cursor, who is typing). Never stored in the document. */
+  sendPresence: (presence: Presence) => void;
+};
+
+export type Presence = {
+  role: "tutor" | "student";
+  documentId: string;
+  page: number;
+  x: number;
+  y: number;
+  visible: boolean;
+  editingTextId: string | null;
 };
 
 type YModule = typeof Y;
@@ -34,6 +46,8 @@ type SyncOptions = {
   useBroadcast?: boolean;
   onPeers: (status: PeerSyncStatus) => void;
   onProblem?: (message: string) => void;
+  onPresence?: (presence: Presence, peerKey: string) => void;
+  onPresenceGone?: (peerKey: string) => void;
 };
 
 const MESSAGE_STATE_VECTOR = 0;
@@ -45,8 +59,9 @@ const APP_ID = "arafatrais.github.io/tutoring";
 type BroadcastMessage = {
   from: string;
   to?: string;
-  kind: "hello" | "bye" | "sv" | "update";
+  kind: "hello" | "bye" | "sv" | "update" | "presence";
   data?: Uint8Array;
+  presence?: Presence;
 };
 
 function frame(type: number, payload: Uint8Array) {
@@ -68,7 +83,15 @@ function toBytes(data: unknown): Uint8Array | null {
 export async function createPeerSync(
   YLib: YModule,
   doc: Y.Doc,
-  { roomCode, useWebrtc = true, useBroadcast = true, onPeers, onProblem }: SyncOptions,
+  {
+    roomCode,
+    useWebrtc = true,
+    useBroadcast = true,
+    onPeers,
+    onProblem,
+    onPresence,
+    onPresenceGone,
+  }: SyncOptions,
 ): Promise<PeerSync> {
   const debug =
     typeof window !== "undefined" &&
@@ -94,6 +117,7 @@ export async function createPeerSync(
 
   let sendRtc: ((message: Uint8Array, target?: string) => void) | null = null;
   let sendBroadcast: ((message: BroadcastMessage) => void) | null = null;
+  let sendRtcPresence: ((presence: Presence) => void) | null = null;
 
   const handleDocUpdate = (update: Uint8Array, origin: unknown) => {
     if (origin !== RTC_ORIGIN && rtcPeers.size > 0) {
@@ -137,7 +161,14 @@ export async function createPeerSync(
       }
       if (message.kind === "bye") {
         broadcastPeers.delete(message.from);
+        onPresenceGone?.(`bc:${message.from}`);
         emitPeers();
+        return;
+      }
+      if (message.kind === "presence" && message.presence) {
+        // The same person can arrive over both transports; WebRTC wins when
+        // present, so ignore browser-channel presence while it is connected.
+        if (rtcPeers.size === 0) onPresence?.(message.presence, `bc:${message.from}`);
         return;
       }
       if (message.kind === "sv" && message.data) {
@@ -192,6 +223,15 @@ export async function createPeerSync(
           roomCode,
         );
         const channel = room.makeAction<Uint8Array>("yjs");
+        const presenceChannel = room.makeAction<Presence>("presence");
+        sendRtcPresence = (presence) => {
+          void presenceChannel.send(presence).catch(() => undefined);
+        };
+        roomCleanups.push(
+          presenceChannel.onMessage((presence, { peerId }) => {
+            onPresence?.(presence, `rtc:${peerId}`);
+          }),
+        );
         if (debug) (window as unknown as { __tutoringRoom?: unknown }).__tutoringRoom = room;
         sendRtc = (message, target) => {
           void channel
@@ -211,6 +251,7 @@ export async function createPeerSync(
           room.onPeerLeave(({ peerId }) => {
             log("peer left", peerId);
             rtcPeers.delete(peerId);
+            onPresenceGone?.(`rtc:${peerId}`);
             emitPeers();
           }),
         );
@@ -276,6 +317,12 @@ export async function createPeerSync(
   emitPeers();
 
   return {
+    sendPresence: (presence) => {
+      if (rtcPeers.size > 0) sendRtcPresence?.(presence);
+      if (broadcastPeers.size > 0) {
+        sendBroadcast?.({ from: selfId, kind: "presence", presence });
+      }
+    },
     destroy: () => {
       if (destroyed) return;
       destroyed = true;
