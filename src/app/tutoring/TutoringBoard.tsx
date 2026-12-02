@@ -271,7 +271,6 @@ const STUDENT_INK = "#386b8c";
 const TEXT_SIZE_STEPS = [0.016, 0.019, 0.022, 0.026, 0.031, 0.037, 0.044, 0.052, 0.062];
 const TEXT_SIZE_MIN = TEXT_SIZE_STEPS[0];
 const TEXT_SIZE_MAX = TEXT_SIZE_STEPS[TEXT_SIZE_STEPS.length - 1];
-const PDF_CHUNK_SIZE = 64_000;
 const SESSION_STORAGE_KEY = "arafatrais-tutoring-session-code";
 const PDF_STORAGE_KEY = "arafatrais-tutoring-pdf";
 const BOARD_STORAGE_KEY = "arafatrais-tutoring-board-state";
@@ -689,6 +688,25 @@ function smoothStroke(points: Point[], pixel: number, aspect: number, strengthPx
     }
     return sumWeight > 0 ? { ...point, x: sumX / sumWeight, y: sumY / sumWeight } : point;
   });
+}
+
+/*
+ * Ink is drawn in its own layer whose units are 1/1000 of the page width in
+ * both directions. The interaction layer stretches a 1×1 box over the page,
+ * which scales x and y differently; iPad Safari draws wide strokes under that
+ * stretch with notches at the joins and square-cut ends.
+ */
+const INK_SCALE = 1000;
+
+function inkPath(points: Point[], aspect: number) {
+  return strokePath(
+    points.map((point) => ({ ...point, x: point.x * INK_SCALE, y: point.y * INK_SCALE * aspect })),
+  );
+}
+
+/** Stored widths were tuned for the stretched layer; keep the same look. */
+function inkStrokeWidth(width: number, aspect: number) {
+  return width * INK_SCALE * Math.sqrt(aspect);
 }
 
 function getAnnotationSegments(annotation: Annotation) {
@@ -1144,7 +1162,6 @@ export default function TutoringBoard() {
   const touchGestureRef = useRef(false);
   // True while the Apple Pencil is down, so a palm cannot start a pinch.
   const penDownRef = useRef(false);
-  const lastPdfRequestRef = useRef<number | null>(null);
   const activeLaserRef = useRef<LaserStroke | null>(null);
   const laserTimeoutRef = useRef<number | null>(null);
   const zoomRef = useRef(1);
@@ -1173,6 +1190,8 @@ export default function TutoringBoard() {
   const pendingPdfIdRef = useRef<string | null>(null);
   const pendingBlankDocumentRef = useRef<string | null>(null);
   const receivedPdfRef = useRef("");
+  // Student: the PDF the tutor has shared and we are fetching.
+  const incomingPdfRef = useRef<{ documentId: string; name: string; size: number } | null>(null);
   const openDocumentsRef = useRef<OpenDocument[]>([SAMPLE_DOCUMENT]);
   const activeDocumentIdRef = useRef("sample");
   const roleRef = useRef<Role>("tutor");
@@ -1497,14 +1516,8 @@ export default function TutoringBoard() {
     const context = syncContextRef.current;
     if (!context) return;
 
-    const base64 = arrayBufferToBase64(await file.arrayBuffer());
-    if (
-      pendingPdfRef.current !== file ||
-      syncContextRef.current !== context
-    ) {
-      return;
-    }
-
+    // Only the name and size go into the shared board; the student fetches
+    // the file itself as a separate, resumable transfer.
     context.doc.transact(() => {
       context.pdfChunks.clear();
       context.pdfMeta.clear();
@@ -1512,14 +1525,6 @@ export default function TutoringBoard() {
       context.pdfMeta.set("documentId", documentId);
       context.pdfMeta.set("size", file.size);
       context.pdfMeta.set("version", Date.now());
-      context.pdfMeta.set("total", Math.ceil(base64.length / PDF_CHUNK_SIZE));
-
-      for (let index = 0; index < base64.length; index += PDF_CHUNK_SIZE) {
-        context.pdfChunks.set(
-          String(index / PDF_CHUNK_SIZE),
-          base64.slice(index, index + PDF_CHUNK_SIZE),
-        );
-      }
     });
   }, []);
 
@@ -2190,29 +2195,6 @@ export default function TutoringBoard() {
     return () => observer.disconnect();
   }, [scheduleTutorViewportSync]);
 
-  // Student: if the tutor's PDF has not started arriving, re-run the sync
-  // handshake and ask the tutor to send it again.
-  useEffect(() => {
-    if (role !== "student" || !awaitingPdf || incomingProgress !== null) return;
-    if (connectionStatus !== "connected") return;
-    let attempts = 0;
-    const ask = () => {
-      const context = syncContextRef.current;
-      if (!context) return;
-      attempts += 1;
-      context.provider.resync();
-      context.session.set("pdfRequest", { nonce: Date.now() });
-    };
-    const first = window.setTimeout(ask, 6000);
-    const repeat = window.setInterval(() => {
-      if (attempts < 6) ask();
-    }, 20000);
-    return () => {
-      window.clearTimeout(first);
-      window.clearInterval(repeat);
-    };
-  }, [awaitingPdf, connectionStatus, incomingProgress, role]);
-
   // React registers wheel and touch handlers as passive, so stop the browser's
   // own page zoom here; the board handles pinch and ⌘/Ctrl+scroll itself.
   useEffect(() => {
@@ -2646,8 +2628,20 @@ export default function TutoringBoard() {
               return next;
             });
           },
-          onTransferProgress: (progress) => {
+          onFileProgress: (_fileId, progress) => {
             if (!cancelled) setIncomingProgress(progress);
+          },
+          getFile: (fileId) =>
+            roleRef.current === "tutor"
+              ? openDocumentsRef.current.find((document) => document.id === fileId)?.file ?? null
+              : null,
+          onFile: (fileId, blob) => {
+            if (cancelled) return;
+            const incoming = incomingPdfRef.current;
+            const name = incoming?.documentId === fileId ? incoming.name : "shared.pdf";
+            const file = new File([blob], name, { type: "application/pdf" });
+            void saveFile(`${name}:${file.size}`, file).catch(() => undefined);
+            void loadPdfFile(file, false, fileId);
           },
         });
         let resolvedSync: PeerSync | null = null;
@@ -2658,6 +2652,10 @@ export default function TutoringBoard() {
           destroy: () => void providerPromise.then((sync) => sync.destroy()),
           sendPresence: (presence) => resolvedSync?.sendPresence(presence),
           resync: () => resolvedSync?.resync(),
+          requestFile: (fileId) => {
+            if (resolvedSync) resolvedSync.requestFile(fileId);
+            else void providerPromise.then((sync) => sync.requestFile(fileId));
+          },
         };
         const syncContext: SyncContext = {
           doc,
@@ -2786,20 +2784,6 @@ export default function TutoringBoard() {
           setPaperMeta(next);
         };
 
-        const ensureActivePdfShared = (force: boolean) => {
-          if (roleRef.current !== "tutor") return;
-          const active = openDocumentsRef.current.find(
-            (document) => document.id === activeDocumentIdRef.current,
-          );
-          if (active?.kind !== "pdf" || !active.file) return;
-          const total = Number(syncContext.pdfMeta.get("total"));
-          const complete =
-            syncContext.pdfMeta.get("documentId") === active.id &&
-            Number.isInteger(total) &&
-            syncContext.pdfChunks.size >= total;
-          if (force || !complete) void publishPdf(active.file, active.id);
-        };
-
         const readSession = (event?: Y.YMapEvent<unknown>) => {
           // Tutor viewport writes are already reflected locally. Re-reading one
           // here also runs the page restoration path, snapping scroll to page start.
@@ -2812,20 +2796,6 @@ export default function TutoringBoard() {
           studentCanEditRef.current = sharedCanEdit;
           setStudentViewMode(sharedViewMode);
           setStudentCanEdit(sharedCanEdit);
-
-          // A student still waiting for the PDF asks for it again; resend the
-          // active one in case the shared copy is missing or incomplete.
-          const pdfRequest = syncContext.session.get("pdfRequest") as
-            | { nonce?: number }
-            | undefined;
-          if (roleRef.current === "tutor" && typeof pdfRequest?.nonce === "number") {
-            const isNew =
-              lastPdfRequestRef.current !== null && lastPdfRequestRef.current !== pdfRequest.nonce;
-            lastPdfRequestRef.current = pdfRequest.nonce;
-            if (isNew) ensureActivePdfShared(true);
-          } else if (roleRef.current === "tutor" && lastPdfRequestRef.current === null) {
-            lastPdfRequestRef.current = 0;
-          }
 
           if (roleRef.current === "student") {
             const sharedView = readFollowView(syncContext.session.get("view"));
@@ -3000,38 +2970,32 @@ export default function TutoringBoard() {
         };
 
         const readPdf = () => {
-          const total = Number(syncContext.pdfMeta.get("total"));
+          if (roleRef.current !== "student") return;
+          const documentId = syncContext.pdfMeta.get("documentId");
           const name = String(syncContext.pdfMeta.get("name") ?? "shared.pdf");
-          const documentId = String(
-            syncContext.pdfMeta.get("documentId") ?? "shared-pdf",
-          );
-          const chunks = syncContext.pdfChunks;
-          if (!Number.isInteger(total) || total < 1) {
-            return;
-          }
-          if (chunks.size < total) return;
-
           const size = Number(syncContext.pdfMeta.get("size"));
-          const version = String(syncContext.pdfMeta.get("version") ?? "");
-          const signature = `${documentId}:${name}:${size}:${version}:${total}:${chunks.size}`;
+          if (typeof documentId !== "string" || !Number.isFinite(size)) return;
+          const signature = `${documentId}:${name}:${size}`;
           if (receivedPdfRef.current === signature) return;
           receivedPdfRef.current = signature;
-          if (
-            pdfFileRef.current?.name === name &&
-            pdfFileRef.current.size === size &&
-            activeDocumentIdRef.current === documentId
-          ) {
-            return;
-          }
-
-          const base64 = Array.from(chunks.entries())
-            .sort(([left], [right]) => Number(left) - Number(right))
-            .map(([, value]) => String(value))
-            .join("");
-          const file = new File([base64ToArrayBuffer(base64)], name, {
-            type: "application/pdf",
-          });
-          void loadPdfFile(file, false, documentId);
+          incomingPdfRef.current = { documentId, name, size };
+          const known = openDocumentsRef.current.find(
+            (document) => document.id === documentId && document.document,
+          );
+          if (known) return; // Already here; readSession switches to it.
+          // Saved from an earlier lesson? Open it without downloading again.
+          // (`?nocache` skips this, for testing transfers between two tabs.)
+          const skipSaved = new URLSearchParams(window.location.search).has("nocache");
+          void (skipSaved ? Promise.resolve(undefined) : loadFile(`${name}:${size}`))
+            .catch(() => undefined)
+            .then((saved) => {
+              if (cancelled || incomingPdfRef.current?.documentId !== documentId) return;
+              if (saved) {
+                void loadPdfFile(new File([saved], name, { type: "application/pdf" }), false, documentId);
+              } else {
+                syncContext.provider.requestFile(documentId);
+              }
+            });
         };
 
         function handlePeers(totalPeers: number, transport: PeerTransport) {
@@ -3040,7 +3004,6 @@ export default function TutoringBoard() {
           setPeerTransport(transport);
           setConnectionStatus(totalPeers > 0 ? "connected" : "pairing");
           if (totalPeers > 0 && previousPeerCount === 0) {
-            ensureActivePdfShared(false);
             setNotice(
               roleRef.current === "tutor"
                 ? "Student connected. Changes are syncing live."
@@ -3072,7 +3035,6 @@ export default function TutoringBoard() {
         syncContext.paper.observe(readPaper);
         syncContext.session.observe(readSession);
         syncContext.pdfMeta.observe(readPdf);
-        syncContext.pdfChunks.observe(readPdf);
         readAnnotations();
         readImages();
         readTextBoxes();
@@ -6022,6 +5984,70 @@ export default function TutoringBoard() {
                     ))}
 
                     <svg
+                      className="ink-layer"
+                      viewBox={`0 0 ${INK_SCALE} ${INK_SCALE * (page.height / page.width)}`}
+                      preserveAspectRatio="none"
+                      aria-hidden="true"
+                    >
+                      {pageAnnotations.map((annotation) =>
+                        getAnnotationSegments(annotation).map((segment, index) => (
+                          <path
+                            key={`${annotation.id}-${index}`}
+                            d={inkPath(segment, page.height / page.width)}
+                            fill="none"
+                            stroke={annotation.color}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            strokeWidth={inkStrokeWidth(annotation.width, page.height / page.width)}
+                            opacity={annotation.opacity}
+                          />
+                        )),
+                      )}
+                      {pageLiveStrokes
+                        .filter((stroke) => stroke.id !== activeStrokeId && stroke.kind !== "laser")
+                        .map((stroke) => (
+                          <path
+                            key={`live-${stroke.id}`}
+                            d={(stroke.segments?.length ? stroke.segments : [stroke.points])
+                              .map((segment) => inkPath(segment, page.height / page.width))
+                              .join(" ")}
+                            fill="none"
+                            stroke={stroke.color}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            strokeWidth={inkStrokeWidth(stroke.width, page.height / page.width)}
+                            opacity={stroke.opacity}
+                          />
+                        ))}
+                      {activeStroke && page.page === activeStrokePage ? (
+                        <path
+                          d={inkPath(activeStroke, page.height / page.width)}
+                          fill="none"
+                          stroke={inkColor}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          strokeWidth={inkStrokeWidth(
+                            activeTool === "highlighter" ? highlighterWidth : inkWidth,
+                            page.height / page.width,
+                          )}
+                          opacity={activeTool === "highlighter" ? 0.28 : 0.92}
+                        />
+                      ) : null}
+                      {activeShape && page.page === activeShape.page ? (
+                        <path
+                          d={activeShape.segments
+                            .map((segment) => inkPath(segment, page.height / page.width))
+                            .join(" ")}
+                          fill="none"
+                          stroke={inkColor}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          strokeWidth={inkStrokeWidth(inkWidth, page.height / page.width)}
+                          opacity={0.92}
+                        />
+                      ) : null}
+                    </svg>
+                    <svg
                       className={`annotation-layer ${visibleTool === "select" ? "annotation-layer--select" : ""} ${!canEdit ? "annotation-layer--readonly" : ""}`}
                       data-page={String(page.page)}
                       style={{
@@ -6055,34 +6081,8 @@ export default function TutoringBoard() {
                                 />
                               ))
                             : null}
-                          {getAnnotationSegments(annotation).map((segment, index) => (
-                            <path
-                              key={`${annotation.id}-${index}`}
-                              d={strokePath(segment)}
-                              fill="none"
-                              stroke={annotation.color}
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                              strokeWidth={annotation.width}
-                              opacity={annotation.opacity}
-                            />
-                          ))}
                         </g>
                       ))}
-                      {pageLiveStrokes
-                        .filter((stroke) => stroke.id !== activeStrokeId && stroke.kind !== "laser")
-                        .map((stroke) => (
-                          <path
-                            key={`live-${stroke.id}`}
-                            d={(stroke.segments?.length ? stroke.segments : [stroke.points]).map(strokePath).join(" ")}
-                            fill="none"
-                            stroke={stroke.color}
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            strokeWidth={stroke.width}
-                            opacity={stroke.opacity}
-                          />
-                        ))}
                       {pageLiveStrokes
                         .filter((stroke) => stroke.id !== activeStrokeId && stroke.kind === "laser")
                         .map((stroke) => {
@@ -6105,28 +6105,6 @@ export default function TutoringBoard() {
                             />
                           );
                         })}
-                      {activeStroke && page.page === activeStrokePage ? (
-                        <path
-                          d={strokePath(activeStroke)}
-                          fill="none"
-                          stroke={inkColor}
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          strokeWidth={activeTool === "highlighter" ? highlighterWidth : inkWidth}
-                          opacity={activeTool === "highlighter" ? 0.28 : 0.92}
-                        />
-                      ) : null}
-                      {activeShape && page.page === activeShape.page ? (
-                        <path
-                          d={activeShape.segments.map(strokePath).join(" ")}
-                          fill="none"
-                          stroke={inkColor}
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          strokeWidth={inkWidth}
-                          opacity={0.92}
-                        />
-                      ) : null}
                       {activeLaser && page.page === activeLaser.page ? (
                         activeLaser.mode === "dot" ? (
                           <ellipse

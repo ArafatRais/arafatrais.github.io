@@ -3607,3 +3607,13 @@ label:focus-within {
   height: 100%;
   transition: width 0.2s ease;
 }
+
+.ink-layer {
+  height: 100%;
+  inset: 0;
+  overflow: visible;
+  pointer-events: none;
+  position: absolute;
+  width: 100%;
+  z-index: 2;
+}

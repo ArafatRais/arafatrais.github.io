@@ -28,6 +28,11 @@ export type PeerSync = {
   sendPresence: (presence: Presence) => void;
   /** Re-run the handshake with everyone, fetching anything we are missing. */
   resync: () => void;
+  /**
+   * Ask peers for a file (a PDF) by id. Arrives through `onFile`; missing
+   * pieces are re-requested until it is complete.
+   */
+  requestFile: (fileId: string) => void;
 };
 
 export type Presence = {
@@ -52,7 +57,51 @@ type SyncOptions = {
   onPresenceGone?: (peerKey: string) => void;
   /** Progress (0–1) of a large incoming transfer such as a PDF; null when idle. */
   onTransferProgress?: (progress: number | null) => void;
+  /** Supply a file a peer asked for, or null if we do not have it. */
+  getFile?: (fileId: string) => Blob | null | undefined;
+  onFileProgress?: (fileId: string, progress: number | null) => void;
+  onFile?: (fileId: string, file: Blob) => void;
 };
+
+/*
+ * Files travel outside the Yjs document, as numbered pieces the receiver
+ * can re-request individually. A dropped piece costs one piece, not the file.
+ */
+const FILE_PART_BYTES = 64 * 1024;
+const FILE_RETRY_MS = 8000;
+
+type FileRequest = { fileId: string; missing: number[] | null };
+
+type WantedFile = {
+  parts: Array<Uint8Array | undefined> | null;
+  received: number;
+  lastAt: number;
+};
+
+function encodeFilePart(fileId: string, index: number, total: number, body: Uint8Array) {
+  const id = new TextEncoder().encode(fileId);
+  const message = new Uint8Array(3 + id.length + 8 + body.length);
+  const view = new DataView(message.buffer);
+  message[0] = 1;
+  view.setUint16(1, id.length);
+  message.set(id, 3);
+  view.setUint32(3 + id.length, index);
+  view.setUint32(7 + id.length, total);
+  message.set(body, 11 + id.length);
+  return message;
+}
+
+function decodeFilePart(message: Uint8Array) {
+  if (message.length < 11 || message[0] !== 1) return null;
+  const view = new DataView(message.buffer, message.byteOffset, message.byteLength);
+  const idLength = view.getUint16(1);
+  if (message.length < 11 + idLength) return null;
+  const fileId = new TextDecoder().decode(message.subarray(3, 3 + idLength));
+  const index = view.getUint32(3 + idLength);
+  const total = view.getUint32(7 + idLength);
+  if (total === 0 || index >= total) return null;
+  return { fileId, index, total, body: message.slice(11 + idLength) };
+}
 
 const MESSAGE_STATE_VECTOR = 0;
 const MESSAGE_UPDATE = 1;
@@ -70,9 +119,11 @@ const APP_ID = "arafatrais.github.io/tutoring";
 type BroadcastMessage = {
   from: string;
   to?: string;
-  kind: "hello" | "bye" | "sv" | "update" | "presence";
+  kind: "hello" | "bye" | "sv" | "update" | "presence" | "file-req" | "file-data";
   data?: Uint8Array;
   presence?: Presence;
+  fileId?: string;
+  file?: Blob;
 };
 
 function frame(type: number, payload: Uint8Array) {
@@ -103,6 +154,9 @@ export async function createPeerSync(
     onPresence,
     onPresenceGone,
     onTransferProgress,
+    getFile,
+    onFileProgress,
+    onFile,
   }: SyncOptions,
 ): Promise<PeerSync> {
   const debug =
@@ -143,6 +197,69 @@ export async function createPeerSync(
   doc.on("update", handleDocUpdate);
   cleanups.push(() => doc.off("update", handleDocUpdate));
 
+  const wantedFiles = new Map<string, WantedFile>();
+  let sendFileRequest: ((request: FileRequest, target?: string) => void) | null = null;
+
+  const missingParts = (wanted: WantedFile) => {
+    if (!wanted.parts) return null;
+    // A plain loop: forEach skips the empty slots, which are what we need.
+    const missing: number[] = [];
+    for (let index = 0; index < wanted.parts.length && missing.length < 4000; index += 1) {
+      if (!wanted.parts[index]) missing.push(index);
+    }
+    return missing;
+  };
+
+  const askForFile = (fileId: string, target?: string) => {
+    const wanted = wantedFiles.get(fileId);
+    if (!wanted) return;
+    wanted.lastAt = Date.now();
+    log("requesting file", fileId, wanted.parts ? `${missingParts(wanted)?.length} parts missing` : "all");
+    sendFileRequest?.({ fileId, missing: missingParts(wanted) }, target);
+    sendBroadcast?.({ from: selfId, kind: "file-req", fileId });
+  };
+
+  const completeFile = (fileId: string, file: Blob) => {
+    if (!wantedFiles.has(fileId)) return;
+    wantedFiles.delete(fileId);
+    onFileProgress?.(fileId, null);
+    log("file complete", fileId, file.size, "bytes");
+    onFile?.(fileId, file);
+  };
+
+  const receiveFilePart = (message: Uint8Array) => {
+    const part = decodeFilePart(message);
+    if (!part) return;
+    const wanted = wantedFiles.get(part.fileId);
+    if (!wanted) return;
+    if (!wanted.parts || wanted.parts.length !== part.total) {
+      wanted.parts = new Array(part.total);
+      wanted.received = 0;
+    }
+    if (!wanted.parts[part.index]) {
+      wanted.parts[part.index] = part.body;
+      wanted.received += 1;
+    }
+    wanted.lastAt = Date.now();
+    if (wanted.received < part.total) {
+      onFileProgress?.(part.fileId, wanted.received / part.total);
+      return;
+    }
+    completeFile(
+      part.fileId,
+      new Blob(wanted.parts as BlobPart[], { type: "application/pdf" }),
+    );
+  };
+
+  // Re-ask for pieces that stopped arriving.
+  const fileWatchdog = window.setInterval(() => {
+    const now = Date.now();
+    wantedFiles.forEach((wanted, fileId) => {
+      if (now - wanted.lastAt >= FILE_RETRY_MS) askForFile(fileId);
+    });
+  }, 2000);
+  cleanups.push(() => window.clearInterval(fileWatchdog));
+
   if (useBroadcast && typeof BroadcastChannel !== "undefined") {
     const channel = new BroadcastChannel(`arafatrais-tutoring-${roomCode}`);
     sendBroadcast = (message) => {
@@ -176,6 +293,23 @@ export async function createPeerSync(
         broadcastPeers.delete(message.from);
         onPresenceGone?.(`bc:${message.from}`);
         emitPeers();
+        return;
+      }
+      if (message.kind === "file-req" && message.fileId) {
+        const file = getFile?.(message.fileId);
+        if (file) {
+          sendBroadcast?.({
+            from: selfId,
+            to: message.from,
+            kind: "file-data",
+            fileId: message.fileId,
+            file,
+          });
+        }
+        return;
+      }
+      if (message.kind === "file-data" && message.fileId && message.file) {
+        completeFile(message.fileId, message.file);
         return;
       }
       if (message.kind === "presence" && message.presence) {
@@ -225,6 +359,16 @@ export async function createPeerSync(
       const incoming = new Map<string, Incoming>();
       let nextTransferId = 1;
 
+      let lastGapRequestAt = 0;
+      // Cheap anti-entropy: compare state vectors now and then, so any
+      // update lost in transit is filled in even if nothing else changes.
+      const antiEntropy = window.setInterval(() => {
+        if (rtcPeers.size === 0) return;
+        const vector = YLib.encodeStateVector(doc);
+        rtcPeers.forEach((peerId) => sendRtc?.(frame(MESSAGE_STATE_VECTOR, vector), peerId));
+      }, 15000);
+      cleanups.push(() => window.clearInterval(antiEntropy));
+
       const reportProgress = () => {
         let received = 0;
         let total = 0;
@@ -250,6 +394,50 @@ export async function createPeerSync(
           roomCode,
         );
         const channel = room.makeAction<Uint8Array>("yjs");
+        const fileRequests = room.makeAction<FileRequest>("file-req");
+        const fileParts = room.makeAction<Uint8Array>("file");
+        sendFileRequest = (request, target) => {
+          if (rtcPeers.size === 0) return;
+          void fileRequests.send(request, target ? { target } : undefined).catch(() => undefined);
+        };
+        // One upload per peer and file; a newer request replaces an older one.
+        const uploads = new Map<string, number>();
+        roomCleanups.push(() => uploads.clear());
+        roomCleanups.push(
+          fileRequests.onMessage((request, { peerId }) => {
+            if (!request || typeof request.fileId !== "string") return;
+            const file = getFile?.(request.fileId);
+            if (!file) return;
+            const key = `${peerId}:${request.fileId}`;
+            const token = (uploads.get(key) ?? 0) + 1;
+            uploads.set(key, token);
+            const total = Math.max(1, Math.ceil(file.size / FILE_PART_BYTES));
+            const indices = Array.isArray(request.missing)
+              ? request.missing.filter((index) => Number.isInteger(index) && index >= 0 && index < total)
+              : Array.from({ length: total }, (_, index) => index);
+            log("sending file", request.fileId, indices.length, "of", total, "parts to", peerId);
+            void (async () => {
+              for (const index of indices) {
+                if (destroyed || uploads.get(key) !== token || !rtcPeers.has(peerId)) return;
+                const body = new Uint8Array(
+                  await file
+                    .slice(index * FILE_PART_BYTES, (index + 1) * FILE_PART_BYTES)
+                    .arrayBuffer(),
+                );
+                await fileParts
+                  .send(encodeFilePart(request.fileId, index, total, body), { target: peerId })
+                  .catch(() => undefined);
+              }
+              if (uploads.get(key) === token) uploads.delete(key);
+            })();
+          }),
+        );
+        roomCleanups.push(
+          fileParts.onMessage((data) => {
+            const bytes = toBytes(data);
+            if (bytes) receiveFilePart(bytes);
+          }),
+        );
         const presenceChannel = room.makeAction<Presence>("presence");
         sendRtcPresence = (presence) => {
           void presenceChannel.send(presence).catch(() => undefined);
@@ -293,6 +481,14 @@ export async function createPeerSync(
             sendRtc?.(frame(MESSAGE_UPDATE, YLib.encodeStateAsUpdate(doc, payload)), peerId);
           } else if (bytes[0] === MESSAGE_UPDATE) {
             YLib.applyUpdate(doc, payload, RTC_ORIGIN);
+            // Yjs holds back changes that arrive after one it never got. If
+            // that happens, ask straight away for everything we are missing.
+            const store = (doc as unknown as { store: { pendingStructs: unknown; pendingDs: unknown } }).store;
+            if ((store.pendingStructs || store.pendingDs) && Date.now() - lastGapRequestAt > 3000) {
+              lastGapRequestAt = Date.now();
+              log("missing an earlier update; resyncing with", peerId);
+              sendRtc?.(frame(MESSAGE_STATE_VECTOR, YLib.encodeStateVector(doc)), peerId);
+            }
           } else if (bytes[0] === MESSAGE_PART && bytes.length > PART_HEADER) {
             const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
             const transferId = view.getUint32(1);
@@ -335,6 +531,7 @@ export async function createPeerSync(
             rtcPeers.add(peerId);
             emitPeers();
             sendRtc?.(frame(MESSAGE_STATE_VECTOR, YLib.encodeStateVector(doc)), peerId);
+            wantedFiles.forEach((_, fileId) => askForFile(fileId, peerId));
           }),
         );
         roomCleanups.push(
@@ -423,6 +620,13 @@ export async function createPeerSync(
   emitPeers();
 
   return {
+    requestFile: (fileId) => {
+      if (destroyed) return;
+      if (!wantedFiles.has(fileId)) {
+        wantedFiles.set(fileId, { parts: null, received: 0, lastAt: 0 });
+      }
+      askForFile(fileId);
+    },
     resync: () => {
       if (destroyed) return;
       log("resync requested");
