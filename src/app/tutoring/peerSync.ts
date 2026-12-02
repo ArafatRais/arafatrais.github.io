@@ -48,10 +48,19 @@ type SyncOptions = {
   onProblem?: (message: string) => void;
   onPresence?: (presence: Presence, peerKey: string) => void;
   onPresenceGone?: (peerKey: string) => void;
+  /** Progress (0–1) of a large incoming transfer such as a PDF; null when idle. */
+  onTransferProgress?: (progress: number | null) => void;
 };
 
 const MESSAGE_STATE_VECTOR = 0;
 const MESSAGE_UPDATE = 1;
+// Large messages (a PDF inside the first sync can be tens of MB) are split
+// into parts. Trystero drops any single message that takes over two minutes,
+// which a big file on a slow connection easily does, and the failure is silent.
+const MESSAGE_PART = 2;
+const PART_BYTES = 192 * 1024;
+const PART_HEADER = 13;
+const STALLED_TRANSFER_MS = 20000;
 const RTC_ORIGIN = Symbol("tutoring-webrtc");
 const BROADCAST_ORIGIN = Symbol("tutoring-broadcast");
 const APP_ID = "arafatrais.github.io/tutoring";
@@ -91,6 +100,7 @@ export async function createPeerSync(
     onProblem,
     onPresence,
     onPresenceGone,
+    onTransferProgress,
   }: SyncOptions,
 ): Promise<PeerSync> {
   const debug =
@@ -208,6 +218,20 @@ export async function createPeerSync(
         }
       };
 
+      type Incoming = { parts: Array<Uint8Array | undefined>; received: number; lastAt: number };
+      const incoming = new Map<string, Incoming>();
+      let nextTransferId = 1;
+
+      const reportProgress = () => {
+        let received = 0;
+        let total = 0;
+        incoming.forEach((transfer) => {
+          received += transfer.received;
+          total += transfer.parts.length;
+        });
+        onTransferProgress?.(total > 0 ? received / total : null);
+      };
+
       const joinRtc = () => {
         if (destroyed) return;
         leaveRtc();
@@ -233,10 +257,73 @@ export async function createPeerSync(
           }),
         );
         if (debug) (window as unknown as { __tutoringRoom?: unknown }).__tutoringRoom = room;
+        const sendRaw = (message: Uint8Array, target?: string) =>
+          channel.send(message, target ? { target } : undefined).catch(() => undefined);
         sendRtc = (message, target) => {
-          void channel
-            .send(message, target ? { target } : undefined)
-            .catch(() => undefined);
+          if (message.length <= PART_BYTES) {
+            void sendRaw(message, target);
+            return;
+          }
+          const transferId = nextTransferId++;
+          const total = Math.ceil(message.length / PART_BYTES);
+          log("sending in parts", message.length, "bytes", total, "parts");
+          void (async () => {
+            for (let index = 0; index < total; index += 1) {
+              if (destroyed) return;
+              const body = message.subarray(index * PART_BYTES, (index + 1) * PART_BYTES);
+              const part = new Uint8Array(PART_HEADER + body.length);
+              const view = new DataView(part.buffer);
+              part[0] = MESSAGE_PART;
+              view.setUint32(1, transferId);
+              view.setUint32(5, index);
+              view.setUint32(9, total);
+              part.set(body, PART_HEADER);
+              // One at a time, so a slow link is never asked to buffer the whole file.
+              await sendRaw(part, target);
+            }
+          })();
+        };
+
+        const handleFrame = (bytes: Uint8Array, peerId: string) => {
+          const payload = bytes.subarray(1);
+          if (bytes[0] === MESSAGE_STATE_VECTOR) {
+            sendRtc?.(frame(MESSAGE_UPDATE, YLib.encodeStateAsUpdate(doc, payload)), peerId);
+          } else if (bytes[0] === MESSAGE_UPDATE) {
+            YLib.applyUpdate(doc, payload, RTC_ORIGIN);
+          } else if (bytes[0] === MESSAGE_PART && bytes.length > PART_HEADER) {
+            const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+            const transferId = view.getUint32(1);
+            const index = view.getUint32(5);
+            const total = view.getUint32(9);
+            if (total === 0 || index >= total || total > 100000) return;
+            const key = `${peerId}:${transferId}`;
+            let transfer = incoming.get(key);
+            if (!transfer) {
+              transfer = { parts: new Array(total), received: 0, lastAt: Date.now() };
+              incoming.set(key, transfer);
+            }
+            if (!transfer.parts[index]) {
+              transfer.parts[index] = bytes.slice(PART_HEADER);
+              transfer.received += 1;
+            }
+            transfer.lastAt = Date.now();
+            if (transfer.received < total) {
+              reportProgress();
+              return;
+            }
+            incoming.delete(key);
+            reportProgress();
+            const length = transfer.parts.reduce((sum, part) => sum + (part?.length ?? 0), 0);
+            const whole = new Uint8Array(length);
+            let offset = 0;
+            transfer.parts.forEach((part) => {
+              if (!part) return;
+              whole.set(part, offset);
+              offset += part.length;
+            });
+            log("received", length, "bytes in", total, "parts");
+            if (whole[0] !== MESSAGE_PART) handleFrame(whole, peerId);
+          }
         };
 
         roomCleanups.push(
@@ -251,6 +338,10 @@ export async function createPeerSync(
           room.onPeerLeave(({ peerId }) => {
             log("peer left", peerId);
             rtcPeers.delete(peerId);
+            incoming.forEach((_, key) => {
+              if (key.startsWith(`${peerId}:`)) incoming.delete(key);
+            });
+            reportProgress();
             onPresenceGone?.(`rtc:${peerId}`);
             emitPeers();
           }),
@@ -259,17 +350,29 @@ export async function createPeerSync(
           channel.onMessage((data, { peerId }) => {
             const bytes = toBytes(data);
             if (!bytes || bytes.length === 0) return;
-            const payload = bytes.subarray(1);
-            if (bytes[0] === MESSAGE_STATE_VECTOR) {
-              sendRtc?.(
-                frame(MESSAGE_UPDATE, YLib.encodeStateAsUpdate(doc, payload)),
-                peerId,
-              );
-            } else if (bytes[0] === MESSAGE_UPDATE) {
-              YLib.applyUpdate(doc, payload, RTC_ORIGIN);
-            }
+            handleFrame(bytes, peerId);
           }),
         );
+        // If a large transfer stops arriving (a dropped packet run, a phone
+        // sleeping), ask that peer again for everything we are missing.
+        const stallCheck = window.setInterval(() => {
+          const now = Date.now();
+          incoming.forEach((transfer, key) => {
+            if (now - transfer.lastAt < STALLED_TRANSFER_MS) return;
+            incoming.delete(key);
+            const peerId = key.slice(0, key.lastIndexOf(":"));
+            log("transfer stalled; asking again", peerId);
+            if (rtcPeers.has(peerId)) {
+              sendRtc?.(frame(MESSAGE_STATE_VECTOR, YLib.encodeStateVector(doc)), peerId);
+            }
+          });
+          reportProgress();
+        }, 5000);
+        roomCleanups.push(() => {
+          window.clearInterval(stallCheck);
+          incoming.clear();
+          onTransferProgress?.(null);
+        });
         roomCleanups.push(
           room.onError((error) => {
             log("error", error.code, error.message);

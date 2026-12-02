@@ -1051,6 +1051,9 @@ export default function TutoringBoard() {
   const [followZoom, setFollowZoom] = useState(1);
   const [followPan, setFollowPan] = useState({ x: 0, y: 0 });
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
+  // Student: a PDF the tutor has open that has not arrived here yet.
+  const [awaitingPdf, setAwaitingPdf] = useState(false);
+  const [incomingProgress, setIncomingProgress] = useState<number | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [lassoPoints, setLassoPoints] = useState<Point[]>([]);
   const [openDocuments, setOpenDocuments] = useState<OpenDocument[]>([
@@ -1516,6 +1519,7 @@ export default function TutoringBoard() {
         setFuture([]);
         void renderPdfPage(document, initialPage);
         void renderPdfPages(document, documentId);
+        setAwaitingPdf(false);
         setNotice(`${file.name} is ready on this board.`);
 
         if (shareWithPeer) {
@@ -2148,11 +2152,31 @@ export default function TutoringBoard() {
     const blockPinch = (event: globalThis.TouchEvent) => {
       if (event.touches.length > 1) event.preventDefault();
     };
+    // iPad Safari reads two quick Apple Pencil strokes as a double-tap (or a
+    // text-selection press) and cancels the second. Pointer events still
+    // arrive, so swallowing the stylus's touch events stops that gesture
+    // handling without affecting drawing or finger scrolling.
+    const isStylus = (event: globalThis.TouchEvent) =>
+      Array.from(event.changedTouches).some(
+        (touch) => (touch as Touch & { touchType?: string }).touchType === "stylus",
+      );
+    const blockStylus = (event: globalThis.TouchEvent) => {
+      if (isStylus(event) && event.cancelable) event.preventDefault();
+    };
+    const blockDoubleTap = (event: MouseEvent) => event.preventDefault();
     stage.addEventListener("wheel", blockWheel, { passive: false });
     stage.addEventListener("touchmove", blockPinch, { passive: false });
+    stage.addEventListener("touchstart", blockStylus, { passive: false });
+    stage.addEventListener("touchmove", blockStylus, { passive: false });
+    stage.addEventListener("touchend", blockStylus, { passive: false });
+    stage.addEventListener("dblclick", blockDoubleTap);
     return () => {
       stage.removeEventListener("wheel", blockWheel);
       stage.removeEventListener("touchmove", blockPinch);
+      stage.removeEventListener("touchstart", blockStylus);
+      stage.removeEventListener("touchmove", blockStylus);
+      stage.removeEventListener("touchend", blockStylus);
+      stage.removeEventListener("dblclick", blockDoubleTap);
     };
   }, []);
 
@@ -2542,6 +2566,9 @@ export default function TutoringBoard() {
               return next;
             });
           },
+          onTransferProgress: (progress) => {
+            if (!cancelled) setIncomingProgress(progress);
+          },
         });
         let resolvedSync: PeerSync | null = null;
         void providerPromise.then((sync) => {
@@ -2739,6 +2766,14 @@ export default function TutoringBoard() {
           const sharedDocumentId = String(
             syncContext.session.get("documentId") ?? "sample",
           );
+          if (roleRef.current === "student") {
+            setAwaitingPdf(
+              sharedDocumentKind === "pdf" &&
+                !openDocumentsRef.current.some(
+                  (document) => document.id === sharedDocumentId && document.document,
+                ),
+            );
+          }
           if (
             roleRef.current === "student" &&
             (sharedDocumentKind === "blank" || sharedDocumentKind === "sample")
@@ -4196,6 +4231,11 @@ export default function TutoringBoard() {
       return;
     }
     straightStrokeRef.current = false;
+    // A quick tap or tick can register a single point; keep it as a dot.
+    if (currentStrokeRef.current.length === 1 && (activeTool === "pen" || activeTool === "highlighter")) {
+      const [dot] = currentStrokeRef.current;
+      currentStrokeRef.current = [dot, { ...dot, x: dot.x + 0.0005 }];
+    }
     if (currentStrokeRef.current.length < 2) {
       currentStrokeRef.current = [];
       setActiveStroke(null);
@@ -4219,9 +4259,9 @@ export default function TutoringBoard() {
       author: role,
     };
 
-    const nextAnnotations = [...annotations, annotation];
     pushHistory();
-    setAnnotations(nextAnnotations);
+    // Functional update: a second stroke can finish before the first re-renders.
+    setAnnotations((current) => [...current, annotation]);
     syncContextRef.current?.annotations.set(annotation.id, annotation);
     if (liveStrokeIdRef.current) {
       syncContextRef.current?.liveStrokes.delete(liveStrokeIdRef.current);
@@ -5618,6 +5658,23 @@ export default function TutoringBoard() {
             onTouchCancel={handleStageTouchEnd}
           >
             <canvas ref={canvasRef} className="pdf-render-cache" aria-hidden="true" />
+            {role === "student" && (awaitingPdf || incomingProgress !== null) ? (
+              <div className="pdf-incoming" role="status">
+                <strong>
+                  {incomingProgress !== null
+                    ? `Receiving your tutor's PDF… ${Math.round(incomingProgress * 100)}%`
+                    : pdfLoading
+                      ? "Opening your tutor's PDF…"
+                      : "Waiting for your tutor's PDF…"}
+                </strong>
+                <span>Large files can take a minute on a slow connection.</span>
+                {incomingProgress !== null ? (
+                  <span className="pdf-incoming__bar">
+                    <span style={{ width: `${Math.round(incomingProgress * 100)}%` }} />
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
             {isFollowing && followZoom > 1.001 ? (
               <button className="follow-reset" type="button" onClick={resetFollowView}>
                 <Icon name="users" />

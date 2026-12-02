@@ -3552,3 +3552,58 @@ label:focus-within {
   height: 14px;
   width: 14px;
 }
+
+/* Stop iPad Safari's press-and-hold loupe and selection on the page while
+   writing; text boxes stay selectable. */
+.paper-page {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.paper-page textarea {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.pdf-incoming {
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  left: 50%;
+  max-width: calc(100% - 32px);
+  padding: 14px 18px;
+  position: absolute;
+  top: 24px;
+  transform: translateX(-50%);
+  width: 340px;
+  z-index: 6;
+}
+
+.pdf-incoming strong {
+  color: var(--foreground);
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+
+.pdf-incoming span {
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.pdf-incoming__bar {
+  background: var(--sunken);
+  display: block;
+  height: 4px;
+  overflow: hidden;
+}
+
+.pdf-incoming__bar span {
+  background: var(--accent);
+  display: block;
+  height: 100%;
+  transition: width 0.2s ease;
+}
