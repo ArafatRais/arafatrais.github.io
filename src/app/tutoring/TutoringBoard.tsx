@@ -49,12 +49,91 @@ type Point = {
   y: number;
 };
 
-type ViewportState = {
-  zoom: number;
-  panX: number;
-  panY: number;
-  scrollRatio: number;
+/**
+ * The part of one page the tutor can see, as fractions of that page. Screens
+ * differ in size, so the student fits this area to their own screen rather
+ * than copying pixel offsets.
+ */
+type FollowView = {
+  documentId: string;
+  page: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
 };
+
+/** Pages in the student's follow view are laid out at this width, then scaled. */
+const FOLLOW_PAGE_WIDTH = 730;
+const FOLLOW_MAX_ZOOM = 4;
+
+function readFollowView(value: unknown): FollowView | null {
+  if (!value || typeof value !== "object") return null;
+  const view = value as Partial<FollowView>;
+  const numbers = [view.page, view.x, view.y, view.w, view.h];
+  if (typeof view.documentId !== "string" || numbers.some((item) => !Number.isFinite(item))) {
+    return null;
+  }
+  const x = Math.min(1, Math.max(0, view.x as number));
+  const y = Math.min(1, Math.max(0, view.y as number));
+  return {
+    documentId: view.documentId,
+    page: Math.max(1, Math.round(view.page as number)),
+    x,
+    y,
+    w: Math.min(1 - x, Math.max(0.05, view.w as number)),
+    h: Math.min(1 - y, Math.max(0.05, view.h as number)),
+  };
+}
+
+type DocumentPlace = { page: number; offset: number };
+
+type FollowLayout = {
+  fit: number;
+  scale: number;
+  x: number;
+  y: number;
+  centerX: number;
+  centerY: number;
+  pan: { x: number; y: number };
+};
+
+/**
+ * Fit the tutor's area into the student's stage, then apply the student's
+ * own zoom and drag. Dragging is kept inside the tutor's area.
+ */
+function computeFollowLayout(
+  view: Pick<FollowView, "x" | "y" | "w" | "h">,
+  stage: { width: number; height: number },
+  pageAspect: number,
+  zoom: number,
+  pan: { x: number; y: number },
+): FollowLayout | null {
+  if (stage.width <= 0 || stage.height <= 0) return null;
+  const pageWidth = FOLLOW_PAGE_WIDTH;
+  const pageHeight = FOLLOW_PAGE_WIDTH * pageAspect;
+  const areaX = view.x * pageWidth;
+  const areaY = view.y * pageHeight;
+  const areaWidth = Math.max(1, view.w * pageWidth);
+  const areaHeight = Math.max(1, view.h * pageHeight);
+  const fit = Math.min(stage.width / areaWidth, stage.height / areaHeight);
+  const scale = fit * zoom;
+  const centerX = areaX + areaWidth / 2;
+  const centerY = areaY + areaHeight / 2;
+  const clampAxis = (center: number, offset: number, start: number, size: number, half: number) =>
+    size > half * 2 ? Math.min(start + size - half, Math.max(start + half, center + offset)) - center : 0;
+  const panX = clampAxis(centerX, pan.x, areaX, areaWidth, stage.width / (2 * scale));
+  const panY = clampAxis(centerY, pan.y, areaY, areaHeight, stage.height / (2 * scale));
+  return {
+    fit,
+    scale,
+    x: stage.width / 2 - (centerX + panX) * scale,
+    y: stage.height / 2 - (centerY + panY) * scale,
+    centerX,
+    centerY,
+    pan: { x: panX, y: panY },
+  };
+}
 
 type TouchPointList = {
   length: number;
@@ -966,6 +1045,12 @@ export default function TutoringBoard() {
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  // Student follow view: the tutor's visible area, plus the student's own
+  // extra zoom and drag on top of it (in page pixels at FOLLOW_PAGE_WIDTH).
+  const [followView, setFollowView] = useState<FollowView | null>(null);
+  const [followZoom, setFollowZoom] = useState(1);
+  const [followPan, setFollowPan] = useState({ x: 0, y: 0 });
+  const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [lassoPoints, setLassoPoints] = useState<Point[]>([]);
   const [openDocuments, setOpenDocuments] = useState<OpenDocument[]>([
@@ -1011,11 +1096,21 @@ export default function TutoringBoard() {
   const touchGestureRef = useRef(false);
   const activeLaserRef = useRef<LaserStroke | null>(null);
   const laserTimeoutRef = useRef<number | null>(null);
-  const followScrollFrameRef = useRef<number | null>(null);
   const zoomRef = useRef(1);
   const panRef = useRef({ x: 0, y: 0 });
   const viewportSyncFrameRef = useRef<number | null>(null);
-  const remoteViewportRef = useRef<ViewportState | null>(null);
+  // Where the tutor last was in each open document, so switching tabs resumes there.
+  const documentPlacesRef = useRef(new Map<string, DocumentPlace>());
+  const followViewRef = useRef<FollowView | null>(null);
+  const followInputsRef = useRef<{
+    view: Pick<FollowView, "x" | "y" | "w" | "h">;
+    aspect: number;
+    zoom: number;
+    layout: FollowLayout | null;
+  } | null>(null);
+  const pendingPlaceRef = useRef<{ documentId: string; place: DocumentPlace } | null>(null);
+  const pagePreviewCacheRef = useRef(new Map<string, RenderedPdfPage[]>());
+  const pagesRenderVersionRef = useRef(0);
   const currentStrokeRef = useRef<Point[]>([]);
   const renderTaskRef = useRef<{ cancel: () => void } | null>(null);
   const renderVersionRef = useRef(0);
@@ -1262,10 +1357,19 @@ export default function TutoringBoard() {
     [],
   );
 
-  const renderPdfPages = useCallback(async (pdfDocument: PdfDocument) => {
+  const renderPdfPages = useCallback(async (pdfDocument: PdfDocument, documentId?: string) => {
+    const version = pagesRenderVersionRef.current + 1;
+    pagesRenderVersionRef.current = version;
+    // Pages already drawn for this document come back instantly.
+    const cached = documentId ? pagePreviewCacheRef.current.get(documentId) : undefined;
+    if (cached && cached.length === pdfDocument.numPages) {
+      setPdfPagePreviews(cached);
+      return;
+    }
     const previews: RenderedPdfPage[] = [];
     for (let pageNumber = 1; pageNumber <= pdfDocument.numPages; pageNumber += 1) {
       const page = await pdfDocument.getPage(pageNumber);
+      if (version !== pagesRenderVersionRef.current) return;
       // Keep a stable CSS viewport, then oversample the backing canvas for
       // Retina displays. JPEG previews smear the thin rules and small text
       // common in exam PDFs, so retain the rendered page losslessly as PNG.
@@ -1293,13 +1397,17 @@ export default function TutoringBoard() {
       const src = canvas.toDataURL("image/png");
       canvas.width = 0;
       canvas.height = 0;
+      if (version !== pagesRenderVersionRef.current) return;
       previews.push({
         page: pageNumber,
         src,
         width: viewport.width,
         height: viewport.height,
       });
+      // Show pages as they are ready rather than waiting for the whole file.
+      if (pageNumber === 1 || pageNumber % 4 === 0) setPdfPagePreviews([...previews]);
     }
+    if (documentId) pagePreviewCacheRef.current.set(documentId, previews);
     setPdfPagePreviews(previews);
   }, []);
 
@@ -1407,7 +1515,7 @@ export default function TutoringBoard() {
         setHistory([]);
         setFuture([]);
         void renderPdfPage(document, initialPage);
-        void renderPdfPages(document);
+        void renderPdfPages(document, documentId);
         setNotice(`${file.name} is ready on this board.`);
 
         if (shareWithPeer) {
@@ -1498,6 +1606,37 @@ export default function TutoringBoard() {
     if (role !== "tutor") return;
     const document = openDocumentsRef.current.find((item) => item.id === documentId);
     if (!document) return;
+    // Come back to where this document was left, not to its first page.
+    const place = documentPlacesRef.current.get(document.id) ?? { page: 1, offset: 0 };
+    pendingPlaceRef.current = { documentId: document.id, place };
+    const cachedPages = pagePreviewCacheRef.current.get(document.id);
+    if (document.kind === "pdf" && document.file && document.document && cachedPages) {
+      const startPage = Math.min(document.pageCount, Math.max(1, place.page));
+      pendingBlankDocumentRef.current = null;
+      pdfDocumentRef.current = document.document;
+      pdfFileRef.current = document.file;
+      setPdfFile(document.file);
+      setDocumentKind("pdf");
+      setDocumentName(document.name);
+      setActiveDocumentId(document.id);
+      pageCountRef.current = document.pageCount;
+      setPageCount(document.pageCount);
+      setPdfPagePreviews(cachedPages);
+      setPaperSize({ width: cachedPages[0].width, height: cachedPages[0].height });
+      setPageNumber(startPage);
+      setPan({ x: 0, y: 0 });
+      setSelectedIds([]);
+      setHistory([]);
+      setFuture([]);
+      const context = syncContextRef.current;
+      context?.doc.transact(() => {
+        context.session.set("documentId", document.id);
+        context.session.set("documentKind", "pdf");
+        context.session.set("page", startPage);
+      });
+      void publishPdf(document.file, document.id);
+      return;
+    }
     if (document.kind === "sample" || document.kind === "blank") {
       setActiveDocumentId(document.id);
       setDocumentKind(document.kind);
@@ -1881,30 +2020,93 @@ export default function TutoringBoard() {
     sharedSeededRef.current = true;
   }, [boardHydrated, role, syncGeneration]);
 
+  // Share which tabs the tutor has open, so closing one closes it for the
+  // student too.
+  useEffect(() => {
+    if (role !== "tutor") return;
+    const context = syncContextRef.current;
+    if (!context) return;
+    const list = openDocuments.map(({ id, kind, name }) => ({ id, kind, name }));
+    if (JSON.stringify(context.session.get("documents")) !== JSON.stringify(list)) {
+      context.session.set("documents", list);
+    }
+  }, [openDocuments, role, syncGeneration]);
+
+  /** The page filling the middle of the tutor's screen, and how much of it shows. */
+  const measureTutorView = useCallback((): FollowView | null => {
+    const stage = stageRef.current;
+    if (!stage) return null;
+    const stageBounds = stage.getBoundingClientRect();
+    const top = stageBounds.top + stage.clientTop;
+    const left = stageBounds.left + stage.clientLeft;
+    const width = stage.clientWidth;
+    const height = stage.clientHeight;
+    const middle = top + height / 2;
+    let best: { page: number; bounds: DOMRect; score: number } | null = null;
+    pageElementsRef.current.forEach((element, page) => {
+      const bounds = element.getBoundingClientRect();
+      if (bounds.width <= 0 || bounds.height <= 0) return;
+      const overlap = Math.max(0, Math.min(bounds.bottom, top + height) - Math.max(bounds.top, top));
+      // Prefer the page under the middle of the screen, then the most visible.
+      const score = (bounds.top <= middle && bounds.bottom >= middle ? height : 0) + overlap;
+      if (!best || score > best.score) best = { page, bounds, score };
+    });
+    if (!best) return null;
+    const { page, bounds } = best as { page: number; bounds: DOMRect };
+    const x0 = Math.max(0, (left - bounds.left) / bounds.width);
+    const y0 = Math.max(0, (top - bounds.top) / bounds.height);
+    const x1 = Math.min(1, (left + width - bounds.left) / bounds.width);
+    const y1 = Math.min(1, (top + height - bounds.top) / bounds.height);
+    if (x1 <= x0 || y1 <= y0) {
+      return { documentId: activeDocumentIdRef.current, page, x: 0, y: 0, w: 1, h: 1 };
+    }
+    return {
+      documentId: activeDocumentIdRef.current,
+      page,
+      x: x0,
+      y: y0,
+      w: x1 - x0,
+      h: y1 - y0,
+    };
+  }, []);
+
   const syncTutorViewport = useCallback(() => {
     const context = syncContextRef.current;
-    const stage = stageRef.current;
-    if (roleRef.current !== "tutor" || !context || !stage) return;
+    if (roleRef.current !== "tutor" || !context) return;
     const activeDocument = openDocumentsRef.current.find(
       (document) => document.id === activeDocumentIdRef.current,
     );
-    const maxScrollTop = Math.max(0, stage.scrollHeight - stage.clientHeight);
-    const scrollRatio = maxScrollTop > 0 ? stage.scrollTop / maxScrollTop : 0;
-    const viewport: ViewportState = {
-      zoom: zoomRef.current,
-      panX: panRef.current.x,
-      panY: panRef.current.y,
-      scrollRatio: Math.min(1, Math.max(0, scrollRatio)),
-    };
+    const view = measureTutorView();
+    if (view) {
+      const stage = stageRef.current;
+      const element = pageElementsRef.current.get(view.page);
+      // While a switched-to document is still being positioned, the stage
+      // briefly shows the wrong place; do not record it.
+      if (stage && element && !pendingPlaceRef.current) {
+        const offset =
+          (stage.getBoundingClientRect().top - element.getBoundingClientRect().top) /
+          Math.max(1, element.getBoundingClientRect().height);
+        documentPlacesRef.current.set(view.documentId, { page: view.page, offset });
+      }
+    }
     context.doc.transact(() => {
       context.session.set("documentId", activeDocumentIdRef.current);
       context.session.set("documentKind", activeDocument?.kind ?? "sample");
-      context.session.set("viewportZoom", viewport.zoom);
-      context.session.set("viewportPanX", viewport.panX);
-      context.session.set("viewportPanY", viewport.panY);
-      context.session.set("viewportScrollRatio", viewport.scrollRatio);
+      if (view) {
+        const previous = readFollowView(context.session.get("view"));
+        const changed =
+          !previous ||
+          previous.documentId !== view.documentId ||
+          previous.page !== view.page ||
+          Math.abs(previous.x - view.x) > 0.002 ||
+          Math.abs(previous.y - view.y) > 0.002 ||
+          Math.abs(previous.w - view.w) > 0.002 ||
+          Math.abs(previous.h - view.h) > 0.002;
+        if (changed) context.session.set("view", view);
+        if (context.session.get("page") !== view.page) context.session.set("page", view.page);
+      }
     });
-  }, []);
+  }, [measureTutorView]);
 
   const scheduleTutorViewportSync = useCallback(() => {
     if (roleRef.current !== "tutor" || viewportSyncFrameRef.current !== null) {
@@ -1916,37 +2118,64 @@ export default function TutoringBoard() {
     });
   }, [syncTutorViewport]);
 
-  const restoreFollowScroll = useCallback(() => {
-    if (
-      roleRef.current !== "student" ||
-      studentViewModeRef.current !== "follow" ||
-      !remoteViewportRef.current ||
-      !stageRef.current
-    ) {
-      return;
-    }
-    const maxScrollTop = Math.max(
-      0,
-      stageRef.current.scrollHeight - stageRef.current.clientHeight,
-    );
-    const stage = stageRef.current;
-    const previousScrollBehavior = stage.style.scrollBehavior;
-    stage.style.scrollBehavior = "auto";
-    stage.scrollTop = remoteViewportRef.current.scrollRatio * maxScrollTop;
-    stage.scrollLeft = 0;
-    stage.style.scrollBehavior = previousScrollBehavior;
-  }, []);
-
   useEffect(() => {
     if (role !== "tutor") return;
     scheduleTutorViewportSync();
-  }, [pan.x, pan.y, role, scheduleTutorViewportSync, zoom]);
+  }, [pan.x, pan.y, role, scheduleTutorViewportSync, zoom, pdfPagePreviews.length, activeDocumentId]);
 
+  // Track the stage size: the tutor resends their view when it changes, and
+  // the student refits the tutor's view to it.
   useEffect(() => {
-    if (role !== "student" || studentViewMode !== "follow") return;
-    const frame = window.requestAnimationFrame(restoreFollowScroll);
+    const stage = stageRef.current;
+    if (!stage || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      setStageSize({ width: stage.clientWidth, height: stage.clientHeight });
+      if (roleRef.current === "tutor") scheduleTutorViewportSync();
+    });
+    observer.observe(stage);
+    return () => observer.disconnect();
+  }, [scheduleTutorViewportSync]);
+
+  // React registers wheel and touch handlers as passive, so stop the browser's
+  // own page zoom here; the board handles pinch and ⌘/Ctrl+scroll itself.
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const blockWheel = (event: globalThis.WheelEvent) => {
+      const following = roleRef.current === "student" && studentViewModeRef.current === "follow";
+      if (event.ctrlKey || event.metaKey || following) event.preventDefault();
+    };
+    const blockPinch = (event: globalThis.TouchEvent) => {
+      if (event.touches.length > 1) event.preventDefault();
+    };
+    stage.addEventListener("wheel", blockWheel, { passive: false });
+    stage.addEventListener("touchmove", blockPinch, { passive: false });
+    return () => {
+      stage.removeEventListener("wheel", blockWheel);
+      stage.removeEventListener("touchmove", blockPinch);
+    };
+  }, []);
+
+  // Resume where the tutor left a document once its pages have laid out.
+  useEffect(() => {
+    const pending = pendingPlaceRef.current;
+    if (!pending || pending.documentId !== activeDocumentId) return;
+    if (documentKind === "pdf" && pdfPagePreviews.length < pending.place.page) return;
+    const frame = window.requestAnimationFrame(() => {
+      const stage = stageRef.current;
+      const element = pageElementsRef.current.get(pending.place.page);
+      if (!stage || !element) return;
+      pendingPlaceRef.current = null;
+      const shift =
+        element.getBoundingClientRect().top -
+        stage.getBoundingClientRect().top +
+        pending.place.offset * element.getBoundingClientRect().height;
+      stage.scrollTop += shift;
+      setPageNumber(pending.place.page);
+      scheduleTutorViewportSync();
+    });
     return () => window.cancelAnimationFrame(frame);
-  }, [activeDocumentId, pageCount, pdfPagePreviews.length, role, restoreFollowScroll, studentViewMode, zoom]);
+  }, [activeDocumentId, documentKind, pdfPagePreviews.length, scheduleTutorViewportSync]);
 
   const updatePage = (nextPage: number, source: "local" | "remote" = "local") => {
     if (
@@ -1985,6 +2214,47 @@ export default function TutoringBoard() {
     }
   };
 
+  /** Student follow view: zoom by `factor`, keeping the point at `anchor` (stage px) still. */
+  const zoomFollowView = (factor: number, anchor?: { x: number; y: number }) => {
+    const inputs = followInputsRef.current;
+    const layout = inputs?.layout;
+    if (!inputs || !layout) return;
+    const nextZoom = Math.min(FOLLOW_MAX_ZOOM, Math.max(1, inputs.zoom * factor));
+    if (nextZoom === inputs.zoom) return;
+    const point = anchor ?? { x: stageSize.width / 2, y: stageSize.height / 2 };
+    const pageX = (point.x - layout.x) / layout.scale;
+    const pageY = (point.y - layout.y) / layout.scale;
+    const nextScale = layout.fit * nextZoom;
+    const wanted = {
+      x: (stageSize.width / 2 - point.x) / nextScale + pageX - layout.centerX,
+      y: (stageSize.height / 2 - point.y) / nextScale + pageY - layout.centerY,
+    };
+    const clamped = computeFollowLayout(inputs.view, stageSize, inputs.aspect, nextZoom, wanted);
+    inputs.zoom = nextZoom;
+    if (clamped) inputs.layout = clamped;
+    setFollowZoom(nextZoom);
+    setFollowPan(clamped?.pan ?? { x: 0, y: 0 });
+  };
+
+  const panFollowView = (deltaX: number, deltaY: number) => {
+    const inputs = followInputsRef.current;
+    const layout = inputs?.layout;
+    if (!inputs || !layout || inputs.zoom <= 1.001) return;
+    const wanted = {
+      x: layout.pan.x + deltaX / layout.scale,
+      y: layout.pan.y + deltaY / layout.scale,
+    };
+    const clamped = computeFollowLayout(inputs.view, stageSize, inputs.aspect, inputs.zoom, wanted);
+    if (!clamped) return;
+    inputs.layout = clamped;
+    setFollowPan(clamped.pan);
+  };
+
+  const resetFollowView = () => {
+    setFollowZoom(1);
+    setFollowPan({ x: 0, y: 0 });
+  };
+
   const handleStageWheel = (event: WheelEvent<HTMLDivElement>) => {
     if (
       roleRef.current === "student" &&
@@ -1992,6 +2262,16 @@ export default function TutoringBoard() {
     ) {
       event.preventDefault();
       event.stopPropagation();
+      if (event.ctrlKey || event.metaKey) {
+        const stage = event.currentTarget.getBoundingClientRect();
+        // Trackpad pinches send small deltas; cap mouse-wheel notches.
+        zoomFollowView(Math.exp(-Math.max(-25, Math.min(25, event.deltaY)) * 0.01), {
+          x: event.clientX - stage.left,
+          y: event.clientY - stage.top,
+        });
+      } else {
+        panFollowView(event.deltaX, event.deltaY);
+      }
       return;
     }
     if (zoom > 1.001 || event.ctrlKey || event.metaKey) {
@@ -2010,15 +2290,13 @@ export default function TutoringBoard() {
   };
 
   const handleStageScroll = () => {
-    if (
-      roleRef.current === "student" &&
-      studentViewModeRef.current === "follow" &&
-      followScrollFrameRef.current === null
-    ) {
-      followScrollFrameRef.current = window.requestAnimationFrame(() => {
-        followScrollFrameRef.current = null;
-        restoreFollowScroll();
-      });
+    if (roleRef.current === "student" && studentViewModeRef.current === "follow") {
+      // The follow view is positioned by transform; never let it scroll.
+      const stage = stageRef.current;
+      if (stage && (stage.scrollTop !== 0 || stage.scrollLeft !== 0)) {
+        stage.scrollTop = 0;
+        stage.scrollLeft = 0;
+      }
       return;
     }
     if (roleRef.current === "tutor") scheduleTutorViewportSync();
@@ -2031,6 +2309,9 @@ export default function TutoringBoard() {
     ) {
       return;
     }
+    // Typing in a text box needs Space, arrows, Home and End.
+    const target = event.target as HTMLElement;
+    if (target.closest("textarea, input, select, [contenteditable='true']")) return;
     if (["ArrowDown", "ArrowUp", "PageDown", "PageUp", "Home", "End", " "].includes(event.key)) {
       event.preventDefault();
       event.stopPropagation();
@@ -2081,6 +2362,18 @@ export default function TutoringBoard() {
       roleRef.current === "student" &&
       studentViewModeRef.current === "follow"
     ) {
+      const center = touchCenter(event.touches);
+      const distance = touchDistance(event.touches);
+      const previous = panTouchRef.current;
+      panTouchRef.current = { ...center, distance };
+      const stage = event.currentTarget.getBoundingClientRect();
+      if (previous.distance > 0 && distance > 0) {
+        zoomFollowView(distance / previous.distance, {
+          x: center.x - stage.left,
+          y: center.y - stage.top,
+        });
+      }
+      panFollowView(previous.x - center.x, previous.y - center.y);
       return;
     }
     const center = touchCenter(event.touches);
@@ -2398,30 +2691,48 @@ export default function TutoringBoard() {
           setStudentViewMode(sharedViewMode);
           setStudentCanEdit(sharedCanEdit);
 
-          const sharedZoom = Number(syncContext.session.get("viewportZoom"));
-          const sharedPanX = Number(syncContext.session.get("viewportPanX"));
-          const sharedPanY = Number(syncContext.session.get("viewportPanY"));
-          const sharedScrollRatio = Number(
-            syncContext.session.get("viewportScrollRatio"),
-          );
-          if (
-            Number.isFinite(sharedZoom) &&
-            Number.isFinite(sharedPanX) &&
-            Number.isFinite(sharedPanY) &&
-            Number.isFinite(sharedScrollRatio)
-          ) {
-            const sharedViewport: ViewportState = {
-              zoom: Math.min(1.6, Math.max(0.7, sharedZoom)),
-              panX: Math.min(520, Math.max(-520, sharedPanX)),
-              panY: Math.min(520, Math.max(-520, sharedPanY)),
-              scrollRatio: Math.min(1, Math.max(0, sharedScrollRatio)),
-            };
-            remoteViewportRef.current = sharedViewport;
-            if (roleRef.current === "student" && sharedViewMode === "follow") {
-              setZoom(sharedViewport.zoom);
-              setPan({ x: sharedViewport.panX, y: sharedViewport.panY });
-              window.requestAnimationFrame(restoreFollowScroll);
+          if (roleRef.current === "student") {
+            const sharedView = readFollowView(syncContext.session.get("view"));
+            const previousView = followViewRef.current;
+            if (
+              sharedView &&
+              (!previousView ||
+                previousView.documentId !== sharedView.documentId ||
+                previousView.page !== sharedView.page)
+            ) {
+              // A new page or document: start from the tutor's view again.
+              setFollowZoom(1);
+              setFollowPan({ x: 0, y: 0 });
             }
+            followViewRef.current = sharedView;
+            setFollowView(sharedView);
+          }
+
+          const sharedTabs = syncContext.session.get("documents");
+          if (roleRef.current === "student" && Array.isArray(sharedTabs)) {
+            const tabs = sharedTabs.filter(
+              (tab): tab is { id: string; kind: DocumentKind; name: string } =>
+                Boolean(tab && typeof tab.id === "string" && typeof tab.name === "string"),
+            );
+            setOpenDocuments((documents) => {
+              // Keep loaded PDFs; drop tabs the tutor closed; follow the tutor's order and names.
+              const next = tabs
+                .map((tab) => {
+                  const known = documents.find((document) => document.id === tab.id);
+                  if (known) return { ...known, name: tab.name };
+                  if (tab.kind === "pdf") return null; // Appears once its file arrives.
+                  return { id: tab.id, kind: tab.kind, name: tab.name, pageCount: 1 } as OpenDocument;
+                })
+                .filter((document): document is OpenDocument => document !== null);
+              const unchanged =
+                next.length === documents.length &&
+                next.every((document, index) => document === documents[index] || (
+                  document.id === documents[index].id && document.name === documents[index].name
+                ));
+              if (unchanged || next.length === 0) return documents;
+              openDocumentsRef.current = next;
+              return next;
+            });
           }
 
           const sharedDocumentKind = syncContext.session.get("documentKind");
@@ -2476,12 +2787,12 @@ export default function TutoringBoard() {
               pdfDocumentRef.current = sharedDocument.document;
               pageCountRef.current = sharedDocument.pageCount;
               setPageCount(sharedDocument.pageCount);
-              setPdfPagePreviews([]);
+              setPdfPagePreviews(pagePreviewCacheRef.current.get(sharedDocumentId) ?? []);
               setSelectedIds([]);
               setHistory([]);
               setFuture([]);
               void renderPdfPage(sharedDocument.document, 1);
-              void renderPdfPages(sharedDocument.document);
+              void renderPdfPages(sharedDocument.document, sharedDocumentId);
             }
           }
 
@@ -2530,9 +2841,7 @@ export default function TutoringBoard() {
           ) {
             setPageNumber(sharedPage);
             setPan({ x: 0, y: 0 });
-            if (roleRef.current === "student" && sharedViewMode === "follow") {
-              window.requestAnimationFrame(restoreFollowScroll);
-            } else {
+            if (roleRef.current !== "student" || sharedViewMode !== "follow") {
               window.requestAnimationFrame(() => {
                 pageElementsRef.current.get(sharedPage)?.scrollIntoView({
                   behavior: "auto",
@@ -2662,7 +2971,7 @@ export default function TutoringBoard() {
         if (syncContextRef.current === context) syncContextRef.current = null;
       }
     };
-  }, [loadPdfFile, publishPdf, renderPdfPage, renderPdfPages, restoreFollowScroll, sessionCode, syncTutorViewport]);
+  }, [loadPdfFile, publishPdf, renderPdfPage, renderPdfPages, sessionCode, syncTutorViewport]);
 
   useEffect(() => {
     const stage = stageRef.current;
@@ -4080,9 +4389,7 @@ export default function TutoringBoard() {
     studentViewModeRef.current = nextMode;
     setStudentViewMode(nextMode);
     syncContextRef.current?.session.set("viewMode", nextMode);
-    if (nextMode === "follow") {
-      window.requestAnimationFrame(restoreFollowScroll);
-    }
+    if (nextMode === "follow") scheduleTutorViewportSync();
     setNotice(
       nextMode === "follow"
         ? "Student view is now following your page."
@@ -4540,6 +4847,26 @@ export default function TutoringBoard() {
           width: paperSize.width,
           height: paperSize.height,
         }));
+  const isFollowing = role === "student" && studentViewMode === "follow";
+  const followTarget =
+    followView && followView.documentId === activeDocumentId ? followView : null;
+  const followPage =
+    pageEntries.find((entry) => entry.page === (followTarget?.page ?? pageNumber)) ??
+    pageEntries.find((entry) => entry.page === pageNumber) ??
+    pageEntries[0];
+  const followArea = followTarget ?? { x: 0, y: 0, w: 1, h: 1 };
+  const followAspect = followPage ? followPage.height / Math.max(1, followPage.width) : 1.414;
+  const followLayout = isFollowing
+    ? computeFollowLayout(followArea, stageSize, followAspect, followZoom, followPan)
+    : null;
+  useEffect(() => {
+    followInputsRef.current = isFollowing
+      ? { view: followArea, aspect: followAspect, zoom: followZoom, layout: followLayout }
+      : null;
+  });
+  const paperStackTransform = followLayout
+    ? `translate(${followLayout.x}px, ${followLayout.y}px) scale(${followLayout.scale})`
+    : `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`;
   const documentPendingClose = closeDocumentId
     ? openDocuments.find((document) => document.id === closeDocumentId) ?? null
     : null;
@@ -5227,11 +5554,11 @@ export default function TutoringBoard() {
                 <Icon name="redo" />
               </button>
               <span className="toolbar-separator" aria-hidden="true" />
-              <button className="icon-button" type="button" aria-label="Zoom out" title="Zoom out" disabled={role === "student" && studentViewMode === "follow"} onClick={() => setZoom((current) => Math.max(0.7, Number((current - 0.1).toFixed(2))))}>
+              <button className="icon-button" type="button" aria-label="Zoom out" title="Zoom out" disabled={isFollowing && followZoom <= 1.001} onClick={() => (isFollowing ? zoomFollowView(1 / 1.25) : setZoom((current) => Math.max(0.7, Number((current - 0.1).toFixed(2)))))}>
                 <Icon name="minus" />
               </button>
-              <span className="zoom-label mono">{Math.round(zoom * 100)}%</span>
-              <button className="icon-button" type="button" aria-label="Zoom in" title="Zoom in" disabled={role === "student" && studentViewMode === "follow"} onClick={() => setZoom((current) => Math.min(1.6, Number((current + 0.1).toFixed(2))))}>
+              <span className="zoom-label mono" title={isFollowing ? "Your zoom on top of the tutor's view" : undefined}>{Math.round((isFollowing ? followZoom : zoom) * 100)}%</span>
+              <button className="icon-button" type="button" aria-label="Zoom in" title="Zoom in" disabled={isFollowing && followZoom >= FOLLOW_MAX_ZOOM - 0.001} onClick={() => (isFollowing ? zoomFollowView(1.25) : setZoom((current) => Math.min(1.6, Number((current + 0.1).toFixed(2)))))}>
                 <Icon name="plus" />
               </button>
               {role === "tutor" ? (
@@ -5291,9 +5618,15 @@ export default function TutoringBoard() {
             onTouchCancel={handleStageTouchEnd}
           >
             <canvas ref={canvasRef} className="pdf-render-cache" aria-hidden="true" />
+            {isFollowing && followZoom > 1.001 ? (
+              <button className="follow-reset" type="button" onClick={resetFollowView}>
+                <Icon name="users" />
+                <span>Back to tutor&apos;s view</span>
+              </button>
+            ) : null}
             <div
-              className="paper-stack"
-              style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
+              className={`paper-stack ${isFollowing ? "paper-stack--follow" : ""}`}
+              style={{ transform: paperStackTransform }}
             >
               {pageEntries.map((page) => {
                 const pageAnnotations = annotations.filter(
@@ -5319,7 +5652,7 @@ export default function TutoringBoard() {
                 return (
                   <article
                     key={`${activeDocumentId}-${page.page}`}
-                    className={`paper-page ${page.page === pageNumber ? "paper-page--active" : ""}`}
+                    className={`paper-page ${page.page === pageNumber ? "paper-page--active" : ""} ${isFollowing && page.page !== followPage?.page ? "paper-page--hidden" : ""}`}
                     data-page={page.page}
                     ref={(element) => {
                       if (element) pageElementsRef.current.set(page.page, element);

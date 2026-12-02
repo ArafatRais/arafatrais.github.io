@@ -3495,3 +3495,60 @@ label:focus-within {
     display: none;
   }
 }
+
+/* Student follow view: one page, positioned and scaled to fit the tutor's
+   visible area, so other pages never show beside it. */
+.canvas-stage--follow {
+  display: block;
+  overflow: hidden;
+  padding: 0;
+  touch-action: none;
+}
+
+.paper-stack--follow {
+  gap: 0;
+  left: 0;
+  max-width: none;
+  min-height: 0;
+  padding: 0;
+  position: absolute;
+  top: 0;
+  transform-origin: 0 0;
+  width: 730px;
+}
+
+.paper-stack--follow .paper-page {
+  width: 100%;
+}
+
+.paper-stack--follow .paper-page--active {
+  outline: none;
+}
+
+.paper-page--hidden {
+  display: none;
+}
+
+.follow-reset {
+  align-items: center;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  color: var(--foreground);
+  cursor: pointer;
+  display: flex;
+  font-size: 0.75rem;
+  gap: 6px;
+  left: 50%;
+  padding: 7px 14px;
+  position: absolute;
+  top: 12px;
+  transform: translateX(-50%);
+  z-index: 5;
+}
+
+.follow-reset svg {
+  height: 14px;
+  width: 14px;
+}
