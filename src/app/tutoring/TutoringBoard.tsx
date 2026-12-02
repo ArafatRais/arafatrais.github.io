@@ -647,6 +647,50 @@ function strokePath(points: Point[]) {
   return `${path} L ${round(last.x)} ${round(last.y)}`;
 }
 
+/**
+ * Stroke stabilisation. Pen positions arrive in whole screen pixels, so a
+ * stroke drawn small and viewed larger shows pixel "staircases". Each point is
+ * averaged with its neighbours along the stroke (a Gaussian over arc length,
+ * measured in screen pixels). The window narrows towards both ends, so a
+ * stroke still starts and stops exactly where the pen did.
+ *
+ * `pixel` is one screen pixel in page-width units; `aspect` is page height
+ * divided by page width, since x and y are fractions of different lengths.
+ */
+function smoothStroke(points: Point[], pixel: number, aspect: number, strengthPx = 2.4): Point[] {
+  const count = points.length;
+  if (count < 3 || pixel <= 0) return points;
+  const sigma = strengthPx * pixel;
+  const along = [0];
+  for (let index = 1; index < count; index += 1) {
+    const dx = points[index].x - points[index - 1].x;
+    const dy = (points[index].y - points[index - 1].y) * aspect;
+    along.push(along[index - 1] + Math.hypot(dx, dy));
+  }
+  const total = along[count - 1];
+  return points.map((point, index) => {
+    const reach = Math.min(sigma * 3, along[index], total - along[index]);
+    if (reach < pixel * 0.5) return point;
+    const spread = reach / 3;
+    let sumX = 0;
+    let sumY = 0;
+    let sumWeight = 0;
+    const add = (other: Point, distance: number) => {
+      const weight = Math.exp(-(distance * distance) / (2 * spread * spread));
+      sumX += other.x * weight;
+      sumY += other.y * weight;
+      sumWeight += weight;
+    };
+    for (let back = index; back >= 0 && along[index] - along[back] <= reach; back -= 1) {
+      add(points[back], along[index] - along[back]);
+    }
+    for (let ahead = index + 1; ahead < count && along[ahead] - along[index] <= reach; ahead += 1) {
+      add(points[ahead], along[ahead] - along[index]);
+    }
+    return sumWeight > 0 ? { ...point, x: sumX / sumWeight, y: sumY / sumWeight } : point;
+  });
+}
+
 function getAnnotationSegments(annotation: Annotation) {
   return annotation.segments?.length ? annotation.segments : [annotation.points];
 }
@@ -1078,6 +1122,7 @@ export default function TutoringBoard() {
   const [penDetected, setPenDetected] = useState(false);
   const [thumbnailsVisible, setThumbnailsVisible] = useState(true);
   const [scribbleEraseEnabled, setScribbleEraseEnabled] = useState(true);
+  const [smoothingEnabled, setSmoothingEnabled] = useState(true);
   const [shapeKind, setShapeKind] = useState<ShapeKind>("arrow");
   const [activeShape, setActiveShape] = useState<{ page: number; segments: Point[][] } | null>(null);
   const [paperMeta, setPaperMeta] = useState<Record<string, PaperMeta>>({});
@@ -1097,6 +1142,9 @@ export default function TutoringBoard() {
   const activePointerPageRef = useRef(1);
   const panTouchRef = useRef<{ x: number; y: number; distance: number } | null>(null);
   const touchGestureRef = useRef(false);
+  // True while the Apple Pencil is down, so a palm cannot start a pinch.
+  const penDownRef = useRef(false);
+  const lastPdfRequestRef = useRef<number | null>(null);
   const activeLaserRef = useRef<LaserStroke | null>(null);
   const laserTimeoutRef = useRef<number | null>(null);
   const zoomRef = useRef(1);
@@ -1137,6 +1185,8 @@ export default function TutoringBoard() {
   const gestureSnapshotRef = useRef<BoardSnapshot | null>(null);
   const straightStrokeRef = useRef(false);
   const strokeStartedAtRef = useRef(0);
+  // Screen pixel size (in page widths) and page aspect for the stroke being drawn.
+  const strokeScaleRef = useRef({ pixel: 0, aspect: 1 });
   const paperMetaRef = useRef<Record<string, PaperMeta>>({});
   const savedFilesRef = useRef(new Set<string>());
   const hydratedSignatureRef = useRef<string | null>(null);
@@ -2140,6 +2190,29 @@ export default function TutoringBoard() {
     return () => observer.disconnect();
   }, [scheduleTutorViewportSync]);
 
+  // Student: if the tutor's PDF has not started arriving, re-run the sync
+  // handshake and ask the tutor to send it again.
+  useEffect(() => {
+    if (role !== "student" || !awaitingPdf || incomingProgress !== null) return;
+    if (connectionStatus !== "connected") return;
+    let attempts = 0;
+    const ask = () => {
+      const context = syncContextRef.current;
+      if (!context) return;
+      attempts += 1;
+      context.provider.resync();
+      context.session.set("pdfRequest", { nonce: Date.now() });
+    };
+    const first = window.setTimeout(ask, 6000);
+    const repeat = window.setInterval(() => {
+      if (attempts < 6) ask();
+    }, 20000);
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(repeat);
+    };
+  }, [awaitingPdf, connectionStatus, incomingProgress, role]);
+
   // React registers wheel and touch handlers as passive, so stop the browser's
   // own page zoom here; the board handles pinch and ⌘/Ctrl+scroll itself.
   useEffect(() => {
@@ -2353,8 +2426,15 @@ export default function TutoringBoard() {
     return Math.hypot(second.clientX - first.clientX, second.clientY - first.clientY);
   };
 
+  // A resting palm plus the Apple Pencil is not a two-finger pinch: only
+  // count fingers, or the palm cancels the stroke being written.
+  const fingersOf = (touches: TouchEvent<HTMLDivElement>["touches"]) =>
+    Array.from(touches).filter(
+      (touch) => (touch as Touch & { touchType?: string }).touchType !== "stylus",
+    );
+
   const handleStageTouchStart = (event: TouchEvent<HTMLDivElement>) => {
-    if (event.touches.length < 2) return;
+    if (penDownRef.current || fingersOf(event.touches).length < 2) return;
     touchGestureRef.current = true;
     currentStrokeRef.current = [];
     setActiveStroke(null);
@@ -2366,12 +2446,12 @@ export default function TutoringBoard() {
     setLassoPoints([]);
     selectionDragRef.current = null;
     resizeRef.current = null;
-    const center = touchCenter(event.touches);
-    panTouchRef.current = { ...center, distance: touchDistance(event.touches) };
+    const center = touchCenter(fingersOf(event.touches));
+    panTouchRef.current = { ...center, distance: touchDistance(fingersOf(event.touches)) };
   };
 
   const handleStageTouchMove = (event: TouchEvent<HTMLDivElement>) => {
-    if (event.touches.length < 2) {
+    if (fingersOf(event.touches).length < 2) {
       if (
         roleRef.current === "student" &&
         studentViewModeRef.current === "follow"
@@ -2386,8 +2466,8 @@ export default function TutoringBoard() {
       roleRef.current === "student" &&
       studentViewModeRef.current === "follow"
     ) {
-      const center = touchCenter(event.touches);
-      const distance = touchDistance(event.touches);
+      const center = touchCenter(fingersOf(event.touches));
+      const distance = touchDistance(fingersOf(event.touches));
       const previous = panTouchRef.current;
       panTouchRef.current = { ...center, distance };
       const stage = event.currentTarget.getBoundingClientRect();
@@ -2400,8 +2480,8 @@ export default function TutoringBoard() {
       panFollowView(previous.x - center.x, previous.y - center.y);
       return;
     }
-    const center = touchCenter(event.touches);
-    const distance = touchDistance(event.touches);
+    const center = touchCenter(fingersOf(event.touches));
+    const distance = touchDistance(fingersOf(event.touches));
     const previousDistance = panTouchRef.current.distance;
     const scaleFactor = previousDistance > 0 ? distance / previousDistance : 1;
     const isPinching = Math.abs(scaleFactor - 1) > 0.008;
@@ -2434,8 +2514,8 @@ export default function TutoringBoard() {
   };
 
   const handleStageTouchEnd = (event: TouchEvent<HTMLDivElement>) => {
-    if (event.touches.length < 2) panTouchRef.current = null;
-    if (event.touches.length === 0) touchGestureRef.current = false;
+    if (fingersOf(event.touches).length < 2) panTouchRef.current = null;
+    if (fingersOf(event.touches).length === 0) touchGestureRef.current = false;
   };
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -2577,6 +2657,7 @@ export default function TutoringBoard() {
         const provider: PeerSync = {
           destroy: () => void providerPromise.then((sync) => sync.destroy()),
           sendPresence: (presence) => resolvedSync?.sendPresence(presence),
+          resync: () => resolvedSync?.resync(),
         };
         const syncContext: SyncContext = {
           doc,
@@ -2705,6 +2786,20 @@ export default function TutoringBoard() {
           setPaperMeta(next);
         };
 
+        const ensureActivePdfShared = (force: boolean) => {
+          if (roleRef.current !== "tutor") return;
+          const active = openDocumentsRef.current.find(
+            (document) => document.id === activeDocumentIdRef.current,
+          );
+          if (active?.kind !== "pdf" || !active.file) return;
+          const total = Number(syncContext.pdfMeta.get("total"));
+          const complete =
+            syncContext.pdfMeta.get("documentId") === active.id &&
+            Number.isInteger(total) &&
+            syncContext.pdfChunks.size >= total;
+          if (force || !complete) void publishPdf(active.file, active.id);
+        };
+
         const readSession = (event?: Y.YMapEvent<unknown>) => {
           // Tutor viewport writes are already reflected locally. Re-reading one
           // here also runs the page restoration path, snapping scroll to page start.
@@ -2717,6 +2812,20 @@ export default function TutoringBoard() {
           studentCanEditRef.current = sharedCanEdit;
           setStudentViewMode(sharedViewMode);
           setStudentCanEdit(sharedCanEdit);
+
+          // A student still waiting for the PDF asks for it again; resend the
+          // active one in case the shared copy is missing or incomplete.
+          const pdfRequest = syncContext.session.get("pdfRequest") as
+            | { nonce?: number }
+            | undefined;
+          if (roleRef.current === "tutor" && typeof pdfRequest?.nonce === "number") {
+            const isNew =
+              lastPdfRequestRef.current !== null && lastPdfRequestRef.current !== pdfRequest.nonce;
+            lastPdfRequestRef.current = pdfRequest.nonce;
+            if (isNew) ensureActivePdfShared(true);
+          } else if (roleRef.current === "tutor" && lastPdfRequestRef.current === null) {
+            lastPdfRequestRef.current = 0;
+          }
 
           if (roleRef.current === "student") {
             const sharedView = readFollowView(syncContext.session.get("view"));
@@ -2931,6 +3040,7 @@ export default function TutoringBoard() {
           setPeerTransport(transport);
           setConnectionStatus(totalPeers > 0 ? "connected" : "pairing");
           if (totalPeers > 0 && previousPeerCount === 0) {
+            ensureActivePdfShared(false);
             setNotice(
               roleRef.current === "tutor"
                 ? "Student connected. Changes are syncing live."
@@ -3664,6 +3774,12 @@ export default function TutoringBoard() {
     }
     // Palm rejection: once a stylus has been used, fingers never draw.
     if (penDetected && event.pointerType === "touch") return;
+    if (event.pointerType === "pen") {
+      penDownRef.current = true;
+      // A pen landing mid "pinch" (really a palm) wins over the gesture.
+      touchGestureRef.current = false;
+      panTouchRef.current = null;
+    }
     const point = pointFromEvent(event);
     const targetPage = Number(event.currentTarget.dataset.page) || pageNumber;
     activePointerPageRef.current = targetPage;
@@ -3782,6 +3898,13 @@ export default function TutoringBoard() {
 
     currentStrokeRef.current = [point];
     strokeStartedAtRef.current = event.timeStamp;
+    {
+      const bounds = event.currentTarget.getBoundingClientRect();
+      strokeScaleRef.current = {
+        pixel: bounds.width > 0 ? 1 / bounds.width : 0,
+        aspect: bounds.width > 0 ? bounds.height / bounds.width : 1,
+      };
+    }
     straightStrokeRef.current = false;
     liveStrokeIdRef.current = createAnnotationId();
     setActiveStrokePage(targetPage);
@@ -3960,11 +4083,13 @@ export default function TutoringBoard() {
     });
     if (nextPoints.length === currentStrokeRef.current.length) return;
     currentStrokeRef.current = nextPoints;
-    setActiveStroke(nextPoints);
-    updateLiveStroke(nextPoints);
+    const shown = smoothedStroke(nextPoints);
+    setActiveStroke(shown);
+    updateLiveStroke(shown);
   };
 
   const handlePointerUp = (event?: PointerEvent<SVGSVGElement>) => {
+    if (event?.pointerType === "pen") penDownRef.current = false;
     if (event?.pointerType === "touch" && touchGestureRef.current) return;
     if (activeTool === "select") {
       const resize = resizeRef.current;
@@ -4213,6 +4338,11 @@ export default function TutoringBoard() {
     return true;
   };
 
+  const smoothedStroke = (points: Point[]) =>
+    smoothingEnabled && (activeTool === "pen" || activeTool === "highlighter") && !straightStrokeRef.current
+      ? smoothStroke(points, strokeScaleRef.current.pixel, strokeScaleRef.current.aspect)
+      : points;
+
   const finishStroke = (endedAt = strokeStartedAtRef.current) => {
     if (
       currentStrokeRef.current.length >= 10 &&
@@ -4247,12 +4377,13 @@ export default function TutoringBoard() {
       return;
     }
 
+    const finalPoints = smoothedStroke(currentStrokeRef.current);
     const annotation: Annotation = {
       id: createAnnotationId(),
       documentId: activeDocumentId,
       page: activePointerPageRef.current,
-      points: currentStrokeRef.current,
-      segments: [currentStrokeRef.current],
+      points: finalPoints,
+      segments: [finalPoints],
       color: inkColor,
       width: activeTool === "highlighter" ? highlighterWidth : inkWidth,
       opacity: activeTool === "highlighter" ? 0.28 : 0.92,
@@ -5406,6 +5537,17 @@ export default function TutoringBoard() {
                       onChange={(event) => setScribbleEraseEnabled(event.target.checked)}
                     />
                     <span>Scribble erase</span>
+                  </label>
+                  <label
+                    className="toolbar-toggle"
+                    title="Smooth out wobble and pixel steps in handwriting"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={smoothingEnabled}
+                      onChange={(event) => setSmoothingEnabled(event.target.checked)}
+                    />
+                    <span>Smooth</span>
                   </label>
                 </>
               ) : null}

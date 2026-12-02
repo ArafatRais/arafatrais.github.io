@@ -26,6 +26,8 @@ export type PeerSync = {
   destroy: () => void;
   /** Ephemeral state (cursor, who is typing). Never stored in the document. */
   sendPresence: (presence: Presence) => void;
+  /** Re-run the handshake with everyone, fetching anything we are missing. */
+  resync: () => void;
 };
 
 export type Presence = {
@@ -109,6 +111,7 @@ export async function createPeerSync(
   const log = (...args: unknown[]) => {
     if (debug) console.info("[tutoring-sync]", new Date().toISOString().slice(11, 23), ...args);
   };
+  if (debug) (window as unknown as { __tutoringDoc?: unknown }).__tutoringDoc = doc;
   const selfId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   const rtcPeers = new Set<string>();
   const broadcastPeers = new Set<string>();
@@ -420,6 +423,15 @@ export async function createPeerSync(
   emitPeers();
 
   return {
+    resync: () => {
+      if (destroyed) return;
+      log("resync requested");
+      const vector = YLib.encodeStateVector(doc);
+      rtcPeers.forEach((peerId) => sendRtc?.(frame(MESSAGE_STATE_VECTOR, vector), peerId));
+      broadcastPeers.forEach((peerId) =>
+        sendBroadcast?.({ from: selfId, to: peerId, kind: "sv", data: vector }),
+      );
+    },
     sendPresence: (presence) => {
       if (rtcPeers.size > 0) sendRtcPresence?.(presence);
       if (broadcastPeers.size > 0) {
