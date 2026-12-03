@@ -709,6 +709,9 @@ function inkStrokeWidth(width: number, aspect: number) {
   return width * INK_SCALE * Math.sqrt(aspect);
 }
 
+/** Set by the deploy workflow; "dev" when running locally. */
+const BUILD_ID = process.env.NEXT_PUBLIC_BUILD_ID ?? "dev";
+
 /** With `?debug=1`, notes a step in the on-screen connection log. */
 function debugLog(...args: unknown[]) {
   if (typeof window === "undefined") return;
@@ -1080,6 +1083,30 @@ export default function TutoringBoard() {
   const [future, setFuture] = useState<BoardSnapshot[]>([]);
   const [sessionCode, setSessionCode] = useState("------");
   const [notice, setNotice] = useState("");
+  // A newer deploy exists than the one this page was loaded from.
+  const [updateAvailable, setUpdateAvailable] = useState<string | null>(null);
+  useEffect(() => {
+    if (BUILD_ID === "dev") return;
+    const check = () => {
+      void fetch(`/tutoring/version.json?t=${Date.now()}`, { cache: "no-store" })
+        .then((response) => (response.ok ? response.json() : null))
+        .then((data: { build?: string } | null) => {
+          if (data?.build && data.build !== BUILD_ID) setUpdateAvailable(data.build);
+        })
+        .catch(() => undefined);
+    };
+    check();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") check();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    const timer = window.setInterval(check, 5 * 60 * 1000);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.clearInterval(timer);
+    };
+  }, []);
+
   // `?debug=1`: an on-screen connection log, for devices without a console.
   const [debugLines, setDebugLines] = useState<string[]>([]);
   const [debugOpen, setDebugOpen] = useState(true);
@@ -6303,11 +6330,28 @@ export default function TutoringBoard() {
               </button>
             </form>
           ) : null}
+          {updateAvailable ? (
+            <div className="update-banner" role="status">
+              <span>A newer version of the board is available.</span>
+              <button
+                type="button"
+                onClick={() => {
+                  // A changed address skips the browser's cached copy of the page.
+                  const url = new URL(window.location.href);
+                  url.searchParams.set("v", updateAvailable.slice(0, 7));
+                  window.location.replace(url.toString());
+                }}
+              >
+                Reload
+              </button>
+            </div>
+          ) : null}
           {debugEnabled ? (
             <div className={`debug-log ${debugOpen ? "" : "debug-log--closed"}`}>
               <div className="debug-log__head">
                 <strong>
-                  Connection log · {role} · {sessionCode} · {peerCount} connected via {peerTransport}
+                  Connection log · {role} · {sessionCode} · {peerCount} connected via {peerTransport} ·
+                  version {BUILD_ID.slice(0, 7)}
                 </strong>
                 <button type="button" onClick={() => setDebugOpen((open) => !open)}>
                   {debugOpen ? "Hide" : "Show"}

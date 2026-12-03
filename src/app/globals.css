@@ -3661,3 +3661,31 @@ label:focus-within {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+.update-banner {
+  align-items: center;
+  background: var(--surface);
+  border: 1px solid var(--accent);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  color: var(--foreground);
+  display: flex;
+  font-size: 0.8rem;
+  gap: 12px;
+  left: 50%;
+  max-width: calc(100vw - 32px);
+  padding: 10px 12px 10px 16px;
+  position: fixed;
+  top: 12px;
+  transform: translateX(-50%);
+  z-index: 70;
+}
+
+.update-banner button {
+  background: var(--accent);
+  border: 0;
+  color: #0b0b0c;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 600;
+  padding: 6px 12px;
+}

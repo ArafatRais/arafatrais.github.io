@@ -27,6 +27,11 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
+        env:
+          NEXT_PUBLIC_BUILD_ID: ${{ github.sha }}
+      # Lets an open tutoring board notice it is out of date (Pages lets
+      # browsers keep pages for 10 minutes) and offer a reload.
+      - run: echo "{\"build\":\"${{ github.sha }}\"}" > out/tutoring/version.json
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
