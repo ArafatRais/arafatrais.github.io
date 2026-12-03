@@ -452,9 +452,9 @@ export default function AcrobatEditor() {
     setLoading(true);
     setNotice(`Opening ${file.name}…`);
     try {
-      const pdfjs = await import("pdfjs-dist/build/pdf.mjs");
+      const pdfjs = (await import("pdfjs-dist/legacy/build/pdf.mjs")) as unknown as typeof import("pdfjs-dist/build/pdf.mjs"); // Legacy build: works on iPad Safari 18
       pdfjs.GlobalWorkerOptions.workerSrc = new URL(
-        "pdfjs-dist/build/pdf.worker.mjs",
+        "pdfjs-dist/legacy/build/pdf.worker.mjs",
         import.meta.url,
       ).toString();
       const data = await file.arrayBuffer();

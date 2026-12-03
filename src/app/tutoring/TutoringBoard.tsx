@@ -1590,11 +1590,15 @@ export default function TutoringBoard() {
       setPdfError("");
 
       try {
-        const pdfjs = await import("pdfjs-dist/build/pdf.mjs");
+        // The legacy build: pdf.js 6's standard build calls features only
+        // the newest browsers have (Math.sumPrecise, Uint8Array.fromBase64),
+        // so it could not open any PDF on iPad Safari 18.
+        const pdfjs = (await import("pdfjs-dist/legacy/build/pdf.mjs")) as unknown as typeof import("pdfjs-dist/build/pdf.mjs");
         pdfjs.GlobalWorkerOptions.workerSrc = new URL(
-          "pdfjs-dist/build/pdf.worker.mjs",
+          "pdfjs-dist/legacy/build/pdf.worker.mjs",
           import.meta.url,
         ).toString();
+        debugLog("opening PDF", file.name, file.size, "B");
         const data = await file.arrayBuffer();
         const loadingTask = pdfjs.getDocument({ data });
         const document = await loadingTask.promise;
@@ -1642,7 +1646,8 @@ export default function TutoringBoard() {
           }
           void publishPdf(file, documentId);
         }
-      } catch {
+      } catch (error) {
+        debugLog("could not open PDF:", error instanceof Error ? `${error.name}: ${error.message}` : error);
         setPdfError("This PDF could not be opened. Try another file.");
       } finally {
         setPdfLoading(false);
@@ -4793,9 +4798,9 @@ export default function TutoringBoard() {
     try {
       const rasterPages: RasterPdfPage[] = [];
       if (targetKind === "pdf" && targetPdfFile) {
-        const pdfjs = await import("pdfjs-dist/build/pdf.mjs");
+        const pdfjs = (await import("pdfjs-dist/legacy/build/pdf.mjs")) as unknown as typeof import("pdfjs-dist/build/pdf.mjs");
         pdfjs.GlobalWorkerOptions.workerSrc = new URL(
-          "pdfjs-dist/build/pdf.worker.mjs",
+          "pdfjs-dist/legacy/build/pdf.worker.mjs",
           import.meta.url,
         ).toString();
         const data = await targetPdfFile.arrayBuffer();
