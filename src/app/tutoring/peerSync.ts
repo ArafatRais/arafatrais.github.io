@@ -167,7 +167,11 @@ export async function createPeerSync(
     typeof window !== "undefined" &&
     new URLSearchParams(window.location.search).has("debug");
   const log = (...args: unknown[]) => {
-    if (debug) console.info("[tutoring-sync]", new Date().toISOString().slice(11, 23), ...args);
+    if (!debug) return;
+    const line = `${new Date().toISOString().slice(11, 19)} ${args.map(String).join(" ")}`;
+    console.info("[tutoring-sync]", line);
+    // Also shown on screen (see the debug panel), since iPad has no console.
+    window.dispatchEvent(new CustomEvent("tutoring-sync-log", { detail: line }));
   };
   if (debug) (window as unknown as { __tutoringDoc?: unknown }).__tutoringDoc = doc;
   const selfId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -233,9 +237,13 @@ export async function createPeerSync(
 
   const receiveFilePart = (message: Uint8Array) => {
     const part = decodeFilePart(message);
-    if (!part) return;
+    if (!part) {
+      log("could not read a file piece of", message.length, "bytes");
+      return;
+    }
     const wanted = wantedFiles.get(part.fileId);
     if (!wanted) return;
+    if (wanted.received === 0) log("first piece received", part.index + 1, "of", part.total);
     if (!wanted.parts || wanted.parts.length !== part.total) {
       wanted.parts = new Array(part.total);
       wanted.received = 0;
@@ -401,8 +409,13 @@ export async function createPeerSync(
         const fileRequests = room.makeAction<FileRequest>("file-req");
         const fileParts = room.makeAction<Uint8Array>("file");
         sendFileRequest = (request, target) => {
-          if (rtcPeers.size === 0) return;
-          void fileRequests.send(request, target ? { target } : undefined).catch(() => undefined);
+          if (rtcPeers.size === 0) {
+            log("no one connected yet; will ask when they join");
+            return;
+          }
+          void fileRequests
+            .send(request, target ? { target } : undefined)
+            .catch((error: unknown) => log("request failed:", error instanceof Error ? error.message : error));
         };
         // One upload per peer and file; a newer request replaces an older one.
         const uploads = new Map<string, number>();
@@ -411,6 +424,7 @@ export async function createPeerSync(
           fileRequests.onMessage((request, { peerId }) => {
             if (!request || typeof request.fileId !== "string") return;
             const file = getFile?.(request.fileId);
+            log("file request from", peerId.slice(0, 6), request.fileId.slice(-8), file ? `have ${file.size} B` : "NOT FOUND here");
             if (!file) return;
             const key = `${peerId}:${request.fileId}`;
             const token = (uploads.get(key) ?? 0) + 1;
@@ -430,8 +444,12 @@ export async function createPeerSync(
                 );
                 await fileParts
                   .send(encodeFilePart(request.fileId, index, total, body), { target: peerId })
-                  .catch(() => undefined);
+                  .catch((error: unknown) => {
+                    if (index === indices[0]) log("send failed:", error instanceof Error ? error.message : error);
+                  });
+                if (index === indices[0]) log("first piece sent");
               }
+              log("finished sending", indices.length, "pieces");
               if (uploads.get(key) === token) uploads.delete(key);
             })();
           }),
@@ -439,7 +457,11 @@ export async function createPeerSync(
         roomCleanups.push(
           fileParts.onMessage((data) => {
             const bytes = toBytes(data);
-            if (bytes) receiveFilePart(bytes);
+            if (!bytes) {
+              log("file piece in unexpected format:", Object.prototype.toString.call(data));
+              return;
+            }
+            receiveFilePart(bytes);
           }),
         );
         const presenceChannel = room.makeAction<Presence>("presence");
@@ -553,7 +575,10 @@ export async function createPeerSync(
         roomCleanups.push(
           channel.onMessage((data, { peerId }) => {
             const bytes = toBytes(data);
-            if (!bytes || bytes.length === 0) return;
+            if (!bytes || bytes.length === 0) {
+              log("sync message in unexpected format:", Object.prototype.toString.call(data));
+              return;
+            }
             handleFrame(bytes, peerId);
           }),
         );

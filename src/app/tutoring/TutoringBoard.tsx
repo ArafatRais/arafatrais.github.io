@@ -709,6 +709,15 @@ function inkStrokeWidth(width: number, aspect: number) {
   return width * INK_SCALE * Math.sqrt(aspect);
 }
 
+/** With `?debug=1`, notes a step in the on-screen connection log. */
+function debugLog(...args: unknown[]) {
+  if (typeof window === "undefined") return;
+  if (!new URLSearchParams(window.location.search).has("debug")) return;
+  const line = `${new Date().toISOString().slice(11, 19)} ${args.map(String).join(" ")}`;
+  console.info("[tutoring-board]", line);
+  window.dispatchEvent(new CustomEvent("tutoring-sync-log", { detail: line }));
+}
+
 function getAnnotationSegments(annotation: Annotation) {
   return annotation.segments?.length ? annotation.segments : [annotation.points];
 }
@@ -1071,6 +1080,25 @@ export default function TutoringBoard() {
   const [future, setFuture] = useState<BoardSnapshot[]>([]);
   const [sessionCode, setSessionCode] = useState("------");
   const [notice, setNotice] = useState("");
+  // `?debug=1`: an on-screen connection log, for devices without a console.
+  const [debugLines, setDebugLines] = useState<string[]>([]);
+  const [debugOpen, setDebugOpen] = useState(true);
+  const [debugEnabled, setDebugEnabled] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(
+      () => setDebugEnabled(new URLSearchParams(window.location.search).has("debug")),
+      0,
+    );
+    const handle = (event: Event) => {
+      const line = (event as CustomEvent<string>).detail;
+      setDebugLines((lines) => [...lines.slice(-59), line]);
+    };
+    window.addEventListener("tutoring-sync-log", handle);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("tutoring-sync-log", handle);
+    };
+  }, []);
   const [connectionStatus, setConnectionStatus] =
     useState<ConnectionStatus>("starting");
   const [peerCount, setPeerCount] = useState(0);
@@ -1516,6 +1544,7 @@ export default function TutoringBoard() {
     const context = syncContextRef.current;
     if (!context) return;
 
+    debugLog("sharing PDF", file.name, file.size, "B as", documentId.slice(-8));
     // Only the name and size go into the shared board; the student fetches
     // the file itself as a separate, resumable transfer.
     context.doc.transact(() => {
@@ -2640,6 +2669,7 @@ export default function TutoringBoard() {
             const incoming = incomingPdfRef.current;
             const name = incoming?.documentId === fileId ? incoming.name : "shared.pdf";
             const file = new File([blob], name, { type: "application/pdf" });
+            debugLog("PDF arrived", file.size, "B; opening");
             void saveFile(`${name}:${file.size}`, file).catch(() => undefined);
             void loadPdfFile(file, false, fileId);
           },
@@ -2978,11 +3008,15 @@ export default function TutoringBoard() {
           const signature = `${documentId}:${name}:${size}`;
           if (receivedPdfRef.current === signature) return;
           receivedPdfRef.current = signature;
+          debugLog("tutor shared", name, size, "B as", documentId.slice(-8));
           incomingPdfRef.current = { documentId, name, size };
           const known = openDocumentsRef.current.find(
             (document) => document.id === documentId && document.document,
           );
-          if (known) return; // Already here; readSession switches to it.
+          if (known) {
+            debugLog("already have this PDF");
+            return; // Already here; readSession switches to it.
+          }
           // Saved from an earlier lesson? Open it without downloading again.
           // (`?nocache` skips this, for testing transfers between two tabs.)
           const skipSaved = new URLSearchParams(window.location.search).has("nocache");
@@ -2998,8 +3032,10 @@ export default function TutoringBoard() {
             .then((saved) => {
               if (cancelled || incomingPdfRef.current?.documentId !== documentId) return;
               if (saved) {
+                debugLog("opening saved copy");
                 void loadPdfFile(new File([saved], name, { type: "application/pdf" }), false, documentId);
               } else {
+                debugLog("asking tutor for the PDF");
                 syncContext.provider.requestFile(documentId);
               }
             });
@@ -4591,10 +4627,10 @@ export default function TutoringBoard() {
   const inviteUrl =
     typeof window === "undefined"
       ? ""
-      : `${window.location.origin}/tutoring?room=${sessionCode}&role=student`;
+      : `${window.location.origin}/tutoring?room=${sessionCode}&role=student${debugEnabled ? "&debug=1" : ""}`;
 
   const copyInvite = async () => {
-    const invite = `${window.location.origin}/tutoring?room=${sessionCode}&role=student`;
+    const invite = `${window.location.origin}/tutoring?room=${sessionCode}&role=student${debugEnabled ? "&debug=1" : ""}`;
     try {
       await navigator.clipboard.writeText(invite);
       setNotice("Invite link copied to clipboard.");
@@ -6266,6 +6302,21 @@ export default function TutoringBoard() {
                 <Icon name="x" />
               </button>
             </form>
+          ) : null}
+          {debugEnabled ? (
+            <div className={`debug-log ${debugOpen ? "" : "debug-log--closed"}`}>
+              <div className="debug-log__head">
+                <strong>
+                  Connection log · {role} · {sessionCode} · {peerCount} connected via {peerTransport}
+                </strong>
+                <button type="button" onClick={() => setDebugOpen((open) => !open)}>
+                  {debugOpen ? "Hide" : "Show"}
+                </button>
+              </div>
+              {debugOpen ? (
+                <pre>{debugLines.length ? debugLines.join("\n") : "Nothing yet."}</pre>
+              ) : null}
+            </div>
           ) : null}
           <div className="board-toast-region" aria-live="polite">
             {notice ? (

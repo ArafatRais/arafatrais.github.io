@@ -3617,3 +3617,47 @@ label:focus-within {
   width: 100%;
   z-index: 2;
 }
+
+.debug-log {
+  background: rgba(10, 10, 11, 0.92);
+  border: 1px solid var(--line-strong);
+  bottom: 12px;
+  color: #d7f5c8;
+  font-family: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  left: 12px;
+  max-width: min(560px, calc(100vw - 24px));
+  position: fixed;
+  z-index: 60;
+}
+
+.debug-log__head {
+  align-items: center;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  gap: 10px;
+  justify-content: space-between;
+  padding: 6px 8px;
+}
+
+.debug-log__head strong {
+  font-weight: 500;
+}
+
+.debug-log__head button {
+  background: transparent;
+  border: 1px solid var(--line-strong);
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  padding: 2px 8px;
+}
+
+.debug-log pre {
+  margin: 0;
+  max-height: 38vh;
+  overflow: auto;
+  padding: 8px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
