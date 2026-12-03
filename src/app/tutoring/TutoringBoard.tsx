@@ -65,6 +65,8 @@ type FollowView = {
 /** Pages in the student's follow view are laid out at this width, then scaled. */
 const FOLLOW_PAGE_WIDTH = 730;
 const FOLLOW_MAX_ZOOM = 4;
+const BOARD_MIN_ZOOM = 0.6;
+const BOARD_MAX_ZOOM = 3;
 
 function readFollowView(value: unknown): FollowView | null {
   if (!value || typeof value !== "object") return null;
@@ -859,8 +861,13 @@ function Icon({ name }: { name: string }) {
   if (name === "eraser") {
     return (
       <svg {...common}>
-        <path d="m7 16 7.8-9.1a2 2 0 0 1 2.9-.2l1.4 1.4a2 2 0 0 1-.2 2.9L11 18H7a2 2 0 0 1 0-2Z" />
-        <path d="m11 18 2 2h6" />
+        {/* A tilted rubber with a shaded tip and a sleeve band. */}
+        <g transform="rotate(-38 12 12)">
+          <rect x="3.5" y="8.2" width="17" height="7.6" rx="1.8" />
+          <path d="M3.5 10a1.8 1.8 0 0 1 1.8-1.8h4.2v7.6H5.3A1.8 1.8 0 0 1 3.5 14Z" fill="currentColor" fillOpacity=".38" />
+          <path d="M9.5 8.2v7.6" />
+        </g>
+        <path d="M5 21h14" opacity=".45" />
       </svg>
     );
   }
@@ -1160,7 +1167,8 @@ export default function TutoringBoard() {
   const [textFontSize, setTextFontSize] = useState(0.026);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [toolMenuOpen, setToolMenuOpen] = useState(false);
+  const toolMenuRef = useRef<HTMLDivElement>(null);
   // Student follow view: the tutor's visible area, plus the student's own
   // extra zoom and drag on top of it (in page pixels at FOLLOW_PAGE_WIDTH).
   const [followView, setFollowView] = useState<FollowView | null>(null);
@@ -1219,7 +1227,7 @@ export default function TutoringBoard() {
   const activeLaserRef = useRef<LaserStroke | null>(null);
   const laserTimeoutRef = useRef<number | null>(null);
   const zoomRef = useRef(1);
-  const panRef = useRef({ x: 0, y: 0 });
+  const zoomAnchorRef = useRef<{ page: number; fx: number; fy: number; ax: number; ay: number } | null>(null);
   const viewportSyncFrameRef = useRef<number | null>(null);
   // Where the tutor last was in each open document, so switching tabs resumes there.
   const documentPlacesRef = useRef(new Map<string, DocumentPlace>());
@@ -1406,8 +1414,31 @@ export default function TutoringBoard() {
 
   useEffect(() => {
     zoomRef.current = zoom;
-    panRef.current = pan;
-  }, [pan, zoom]);
+  }, [zoom]);
+
+  // Close the tool settings menu on a tap elsewhere or a tool change.
+  useEffect(() => {
+    if (!toolMenuOpen) return;
+    const close = (event: globalThis.PointerEvent) => {
+      if (!toolMenuRef.current?.contains(event.target as Node)) setToolMenuOpen(false);
+    };
+    window.addEventListener("pointerdown", close);
+    return () => window.removeEventListener("pointerdown", close);
+  }, [toolMenuOpen]);
+
+  // After a zoom, scroll so the point that was under the fingers or cursor
+  // (or the middle of the screen) is still there, on the same page.
+  useLayoutEffect(() => {
+    const anchor = zoomAnchorRef.current;
+    const stage = stageRef.current;
+    zoomAnchorRef.current = null;
+    if (!anchor || !stage) return;
+    const element = pageElementsRef.current.get(anchor.page);
+    if (!element) return;
+    const rect = element.getBoundingClientRect();
+    stage.scrollLeft += rect.left + anchor.fx * rect.width - anchor.ax;
+    stage.scrollTop += rect.top + anchor.fy * rect.height - anchor.ay;
+  }, [zoom]);
 
   useEffect(() => {
     if (
@@ -1743,7 +1774,6 @@ export default function TutoringBoard() {
       setPdfPagePreviews(cachedPages);
       setPaperSize({ width: cachedPages[0].width, height: cachedPages[0].height });
       setPageNumber(startPage);
-      setPan({ x: 0, y: 0 });
       setSelectedIds([]);
       setHistory([]);
       setFuture([]);
@@ -2240,7 +2270,7 @@ export default function TutoringBoard() {
   useEffect(() => {
     if (role !== "tutor") return;
     scheduleTutorViewportSync();
-  }, [pan.x, pan.y, role, scheduleTutorViewportSync, zoom, pdfPagePreviews.length, activeDocumentId]);
+  }, [role, scheduleTutorViewportSync, zoom, pdfPagePreviews.length, activeDocumentId]);
 
   // Track the stage size: the tutor resends their view when it changes, and
   // the student refits the tutor's view to it.
@@ -2328,7 +2358,6 @@ export default function TutoringBoard() {
 
     const boundedPage = Math.min(pageCountRef.current, Math.max(1, nextPage));
     setPageNumber(boundedPage);
-    setPan({ x: 0, y: 0 });
     window.requestAnimationFrame(() => {
       pageElementsRef.current.get(boundedPage)?.scrollIntoView({
         behavior: "auto",
@@ -2394,6 +2423,41 @@ export default function TutoringBoard() {
     setFollowPan({ x: 0, y: 0 });
   };
 
+  /**
+   * Zoom the board (not in follow view) so the point at `anchor` (client px,
+   * default: the middle of the stage) stays put. Zoom resizes the pages
+   * rather than scaling them, so scrolling and page positions stay exact.
+   */
+  const zoomBoard = (nextZoom: (current: number) => number, anchor?: { x: number; y: number }) => {
+    const stage = stageRef.current;
+    const current = zoomRef.current;
+    const next = Math.min(BOARD_MAX_ZOOM, Math.max(BOARD_MIN_ZOOM, Number(nextZoom(current).toFixed(3))));
+    if (!stage || Math.abs(next - current) < 0.001) return;
+    const stageRect = stage.getBoundingClientRect();
+    const ax = anchor?.x ?? stageRect.left + stageRect.width / 2;
+    const ay = anchor?.y ?? stageRect.top + stageRect.height / 2;
+    let best: { page: number; rect: DOMRect; distance: number } | null = null;
+    pageElementsRef.current.forEach((element, page) => {
+      if (!element.isConnected) return;
+      const rect = element.getBoundingClientRect();
+      if (rect.height === 0) return;
+      const distance = ay < rect.top ? rect.top - ay : ay > rect.bottom ? ay - rect.bottom : 0;
+      if (!best || distance < best.distance) best = { page, rect, distance };
+    });
+    const found = best as { page: number; rect: DOMRect; distance: number } | null;
+    zoomAnchorRef.current = found
+      ? {
+          page: found.page,
+          fx: (ax - found.rect.left) / found.rect.width,
+          fy: (ay - found.rect.top) / found.rect.height,
+          ax,
+          ay,
+        }
+      : null;
+    zoomRef.current = next;
+    setZoom(next);
+  };
+
   const handleStageWheel = (event: WheelEvent<HTMLDivElement>) => {
     if (
       roleRef.current === "student" &&
@@ -2413,18 +2477,11 @@ export default function TutoringBoard() {
       }
       return;
     }
-    if (zoom > 1.001 || event.ctrlKey || event.metaKey) {
+    if (event.ctrlKey || event.metaKey) {
+      // Trackpad pinch (and Ctrl/⌘+wheel); ordinary scrolling stays native.
       event.preventDefault();
-      if (event.ctrlKey || event.metaKey) {
-        const direction = event.deltaY > 0 ? -0.05 : 0.05;
-        setZoom((current) => Math.min(1.6, Math.max(0.7, Number((current + direction).toFixed(2)))));
-      } else {
-        setPan((current) => ({
-          x: Math.max(-520, Math.min(520, current.x - event.deltaX)),
-          y: Math.max(-520, Math.min(520, current.y - event.deltaY)),
-        }));
-      }
-      return;
+      const factor = Math.exp(-Math.max(-25, Math.min(25, event.deltaY)) * 0.01);
+      zoomBoard((current) => current * factor, { x: event.clientX, y: event.clientY });
     }
   };
 
@@ -2532,27 +2589,10 @@ export default function TutoringBoard() {
       y: center.y - panTouchRef.current.y,
     };
     panTouchRef.current = { ...center, distance };
-    if (zoom <= 1.001 && !isPinching) {
-      if (
-        roleRef.current === "student" &&
-        studentViewModeRef.current === "follow"
-      ) {
-        return;
-      }
-      stageRef.current?.scrollBy({ top: -delta.y, left: -delta.x });
-      return;
+    stageRef.current?.scrollBy({ top: -delta.y, left: -delta.x });
+    if (isPinching && previousDistance > 0 && distance > 0) {
+      zoomBoard((current) => current * scaleFactor, center);
     }
-    if (previousDistance > 0 && distance > 0) {
-      setZoom((current) => {
-        const next = Math.min(1.6, Math.max(0.7, Number((current * scaleFactor).toFixed(2))));
-        if (next <= 1) setPan({ x: 0, y: 0 });
-        return next;
-      });
-    }
-    setPan((current) => ({
-      x: Math.max(-520, Math.min(520, current.x + delta.x)),
-      y: Math.max(-520, Math.min(520, current.y + delta.y)),
-    }));
   };
 
   const handleStageTouchEnd = (event: TouchEvent<HTMLDivElement>) => {
@@ -3015,8 +3055,7 @@ export default function TutoringBoard() {
             sharedPage <= pageCountRef.current
           ) {
             setPageNumber(sharedPage);
-            setPan({ x: 0, y: 0 });
-            if (roleRef.current !== "student" || sharedViewMode !== "follow") {
+                  if (roleRef.current !== "student" || sharedViewMode !== "follow") {
               window.requestAnimationFrame(() => {
                 pageElementsRef.current.get(sharedPage)?.scrollIntoView({
                   behavior: "auto",
@@ -5073,7 +5112,11 @@ export default function TutoringBoard() {
   });
   const paperStackTransform = followLayout
     ? `translate(${followLayout.x}px, ${followLayout.y}px) scale(${followLayout.scale})`
-    : `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`;
+    : undefined;
+  // Page width at 100% is the stage's width (up to the page's natural
+  // width); zoom multiplies it and the stage scrolls both ways.
+  const basePageWidth = stageSize.width > 0 ? Math.min(FOLLOW_PAGE_WIDTH, stageSize.width - 36) : FOLLOW_PAGE_WIDTH;
+  const boardPageWidth = Math.max(200, basePageWidth * zoom);
   const documentPendingClose = closeDocumentId
     ? openDocuments.find((document) => document.id === closeDocumentId) ?? null
     : null;
@@ -5106,6 +5149,90 @@ export default function TutoringBoard() {
             : "Waiting for student";
   const showDetails = role === "tutor" && detailsVisible;
   const documentTabs = openDocuments;
+  const studentLocked = role === "student" && studentViewMode === "follow";
+  const pageNav = (
+    <div className="page-nav" role="group" aria-label="Pages">
+      {documentKind === "pdf" && pageCount > 1 ? (
+        <button
+          className={`icon-button ${thumbnailsVisible ? "icon-button--active" : ""}`}
+          type="button"
+          aria-label={thumbnailsVisible ? "Hide page thumbnails" : "Show page thumbnails"}
+          aria-pressed={thumbnailsVisible}
+          title={thumbnailsVisible ? "Hide page thumbnails" : "Show page thumbnails"}
+          onClick={() => setThumbnailsVisible((visible) => !visible)}
+        >
+          <Icon name="pages" />
+        </button>
+      ) : null}
+      <button
+        className="icon-button"
+        type="button"
+        aria-label="Previous page"
+        disabled={pageNumber === 1 || studentLocked}
+        onClick={() => updatePage(pageNumber - 1)}
+      >
+        <Icon name="chevron-left" />
+      </button>
+      <span className="page-count mono">
+        <strong>{pageNumber}</strong>
+        <span>/ {effectivePageCount}</span>
+      </span>
+      <button
+        className="icon-button"
+        type="button"
+        aria-label="Next page"
+        disabled={pageNumber === effectivePageCount || studentLocked}
+        onClick={() => updatePage(pageNumber + 1)}
+      >
+        <Icon name="chevron-right" />
+      </button>
+    </div>
+  );
+  const zoomControls = (
+    <div className="zoom-controls" role="group" aria-label="Zoom">
+      <button
+        className="icon-button"
+        type="button"
+        aria-label="Zoom out"
+        title="Zoom out"
+        disabled={isFollowing ? followZoom <= 1.001 : zoom <= BOARD_MIN_ZOOM + 0.001}
+        onClick={() => (isFollowing ? zoomFollowView(1 / 1.25) : zoomBoard((current) => current / 1.15))}
+      >
+        <Icon name="minus" />
+      </button>
+      <button
+        className="zoom-label mono"
+        type="button"
+        title={isFollowing ? "Your zoom on top of the tutor's view · tap to reset" : "Tap to reset to 100%"}
+        onClick={() => (isFollowing ? resetFollowView() : zoomBoard(() => 1))}
+      >
+        {Math.round((isFollowing ? followZoom : zoom) * 100)}%
+      </button>
+      <button
+        className="icon-button"
+        type="button"
+        aria-label="Zoom in"
+        title="Zoom in"
+        disabled={isFollowing ? followZoom >= FOLLOW_MAX_ZOOM - 0.001 : zoom >= BOARD_MAX_ZOOM - 0.001}
+        onClick={() => (isFollowing ? zoomFollowView(1.25) : zoomBoard((current) => current * 1.15))}
+      >
+        <Icon name="plus" />
+      </button>
+    </div>
+  );
+  const referenceTableButton = (
+    <button
+      className={`bar-button ${periodicTableOpen ? "bar-button--active" : ""}`}
+      type="button"
+      aria-expanded={periodicTableOpen}
+      aria-controls="aqa-periodic-table-viewer"
+      onClick={() => setPeriodicTableOpen((open) => !open)}
+      title={periodicTableOpen ? "Hide AQA periodic table" : "Show AQA periodic table"}
+    >
+      <Icon name="table" />
+      <span>Periodic table</span>
+    </button>
+  );
 
   if (isUnjoinedStudent) {
     return (
@@ -5319,84 +5446,23 @@ export default function TutoringBoard() {
               ) : null}
             </div>
             <div className="document-tabbar__actions">
-              {role === "tutor" ? (
-                <div className="document-tabbar__mode-switch" role="group" aria-label="Student page access">
+              {role === "student" ? (
+                <>
+                  {pageNav}
+                  {zoomControls}
+                  {referenceTableButton}
                   <button
-                    className={studentViewMode === "follow" ? "document-tabbar__mode--active" : ""}
+                    className="bar-button"
                     type="button"
-                    aria-pressed={studentViewMode === "follow"}
-                    onClick={() => updateStudentViewMode("follow")}
-                    title="Keep the student on your current page and view"
+                    aria-expanded={joinPromptVisible}
+                    onClick={() => setJoinPromptVisible((visible) => !visible)}
+                    title="Enter a session code to reconnect or join a different lesson"
                   >
-                    Follow tutor
+                    <Icon name="refresh" />
+                    <span>{connectionStatus === "connected" ? "Change code" : "Reconnect"}</span>
                   </button>
-                  <button
-                    className={studentViewMode === "free" ? "document-tabbar__mode--active" : ""}
-                    type="button"
-                    aria-pressed={studentViewMode === "free"}
-                    onClick={() => updateStudentViewMode("free")}
-                    title="Let the student browse pages independently"
-                  >
-                    Free navigation
-                  </button>
-                </div>
+                </>
               ) : null}
-              {role === "tutor" && studentViewMode === "free" ? (
-                <button
-                  className="document-tabbar__add document-tabbar__add--accent"
-                  type="button"
-                  onClick={bringStudentHere}
-                  title="Jump the student to the page you are on"
-                >
-                  <Icon name="users" />
-                  <span>Bring student here</span>
-                </button>
-              ) : null}
-              {role === "tutor" ? (
-                <button
-                  className="document-tabbar__add"
-                  type="button"
-                  onClick={() => void openLessons()}
-                  title="Reopen an earlier lesson"
-                >
-                  <Icon name="bookmark" />
-                  <span>Lessons</span>
-                </button>
-              ) : null}
-              {role === "tutor" ? (
-                <button
-                  className="document-tabbar__add"
-                  type="button"
-                  onClick={() => setInviteOpen(true)}
-                  title="Show the invite link and QR code"
-                >
-                  <Icon name="share" />
-                  <span>Invite</span>
-                </button>
-              ) : null}
-              {role === "tutor" ? (
-                <button
-                  className="document-tabbar__add"
-                  type="button"
-                  onClick={() => void openAqaChemistryBooklet()}
-                  disabled={pdfLoading}
-                  title="Open the saved AQA Chemistry booklet as an annotatable PDF"
-                >
-                  <Icon name="plus" />
-                  <span>{pdfLoading ? "Opening…" : "AQA PDF"}</span>
-                </button>
-              ) : null}
-              <button
-                className="document-tabbar__add document-tabbar__add--reference"
-                type="button"
-                aria-expanded={periodicTableOpen}
-                aria-controls="aqa-periodic-table-viewer"
-                onClick={() => setPeriodicTableOpen((open) => !open)}
-                title={periodicTableOpen ? "Hide AQA periodic table" : "Show AQA periodic table"}
-              >
-                <Icon name="table" />
-                <span>AQA table</span>
-              </button>
               <span
                 className="header-status document-tabbar__status"
                 title={connectionDescription}
@@ -5414,7 +5480,7 @@ export default function TutoringBoard() {
                     type="button"
                     aria-pressed={role === "tutor"}
                     disabled={role === "student" && !rolePreviewActive}
-                    title={role === "student" && !rolePreviewActive ? "Tutor controls are only available in the tutor workspace" : "Switch to tutor view"}
+                    title="Switch to tutor view"
                     onClick={() => switchRole("tutor")}
                   >
                     Tutor
@@ -5431,184 +5497,200 @@ export default function TutoringBoard() {
               ) : null}
             </div>
           </div>
-          <div className="workspace-toolbar" role="toolbar" aria-label="Document and annotation tools">
-            <div className="toolbar-group toolbar-group--pages">
-              {role === "tutor" ? (
+
+          {role === "tutor" ? (
+            <div className="board-bar board-bar--nav" role="toolbar" aria-label="Pages and lesson">
+              <div className="board-bar__side">
                 <button
-                  className={`toolbar-button toolbar-button--details ${detailsVisible ? "toolbar-button--active" : ""}`}
+                  className={`icon-button ${detailsVisible ? "icon-button--active" : ""}`}
                   type="button"
                   aria-pressed={detailsVisible}
-                  onClick={() => setDetailsVisible((visible) => !visible)}
+                  aria-label={detailsVisible ? "Hide tutor details" : "Show tutor details"}
                   title={detailsVisible ? "Hide tutor details" : "Show tutor details"}
+                  onClick={() => setDetailsVisible((visible) => !visible)}
                 >
                   <Icon name="sidebar" />
-                  <span>{detailsVisible ? "Hide details" : "Show details"}</span>
                 </button>
-              ) : null}
-              <button
-                className="icon-button"
-                type="button"
-                aria-label="Previous page"
-                disabled={pageNumber === 1 || (role === "student" && studentViewMode === "follow")}
-                onClick={() => updatePage(pageNumber - 1)}
-              >
-                <Icon name="chevron-left" />
-              </button>
-              <span className="page-count mono">
-                <strong>{String(pageNumber).padStart(2, "0")}</strong>
-                <span>/ {String(effectivePageCount).padStart(2, "0")}</span>
-              </span>
-              <button
-                className="icon-button"
-                type="button"
-                aria-label="Next page"
-                disabled={pageNumber === effectivePageCount || (role === "student" && studentViewMode === "follow")}
-                onClick={() => updatePage(pageNumber + 1)}
-              >
-                <Icon name="chevron-right" />
-              </button>
-              {documentKind === "pdf" && pageCount > 1 ? (
-                <button
-                  className={`icon-button ${thumbnailsVisible ? "icon-button--active" : ""}`}
-                  type="button"
-                  aria-label={thumbnailsVisible ? "Hide page thumbnails" : "Show page thumbnails"}
-                  aria-pressed={thumbnailsVisible}
-                  title={thumbnailsVisible ? "Hide page thumbnails" : "Show page thumbnails"}
-                  onClick={() => setThumbnailsVisible((visible) => !visible)}
-                >
-                  <Icon name="pages" />
-                </button>
-              ) : null}
-              {documentKind === "blank" && role === "tutor" ? (
-                <>
+                {pageNav}
+                {documentKind === "blank" ? (
+                  <>
+                    <button
+                      className="bar-button"
+                      type="button"
+                      onClick={addBlankPage}
+                      title="Add a page to these notes"
+                    >
+                      <Icon name="plus" />
+                      <span>Page</span>
+                    </button>
+                    <select
+                      className="toolbar-select"
+                      aria-label="Paper style"
+                      value={activePaper.style}
+                      onChange={(event) => updatePaper({ style: event.target.value as PaperStyle })}
+                    >
+                      <option value="plain">Plain</option>
+                      <option value="lined">Lined</option>
+                      <option value="grid">Squared</option>
+                      <option value="graph">Graph</option>
+                    </select>
+                  </>
+                ) : null}
+              </div>
+              <div className="board-bar__center">
+                <div className="document-tabbar__mode-switch" role="group" aria-label="Student page access">
                   <button
-                    className="toolbar-button"
+                    className={studentViewMode === "follow" ? "document-tabbar__mode--active" : ""}
                     type="button"
-                    onClick={addBlankPage}
-                    title="Add a page to these notes"
+                    aria-pressed={studentViewMode === "follow"}
+                    onClick={() => updateStudentViewMode("follow")}
+                    title="Keep the student on your current page and view"
                   >
-                    <Icon name="plus" />
-                    <span>Page</span>
+                    Follow tutor
                   </button>
-                  <select
-                    className="toolbar-select"
-                    aria-label="Paper style"
-                    value={activePaper.style}
-                    onChange={(event) => updatePaper({ style: event.target.value as PaperStyle })}
+                  <button
+                    className={studentViewMode === "free" ? "document-tabbar__mode--active" : ""}
+                    type="button"
+                    aria-pressed={studentViewMode === "free"}
+                    onClick={() => updateStudentViewMode("free")}
+                    title="Let the student browse pages independently"
                   >
-                    <option value="plain">Plain</option>
-                    <option value="lined">Lined</option>
-                    <option value="grid">Squared</option>
-                    <option value="graph">Graph</option>
-                  </select>
-                </>
+                    Free
+                  </button>
+                </div>
+                {studentViewMode === "free" ? (
+                  <button
+                    className="bar-button bar-button--accent"
+                    type="button"
+                    onClick={bringStudentHere}
+                    title="Jump the student to the page you are on"
+                  >
+                    <Icon name="users" />
+                    <span>Bring here</span>
+                  </button>
+                ) : null}
+              </div>
+              <div className="board-bar__side board-bar__side--end">
+                {zoomControls}
+                <span className="toolbar-separator" aria-hidden="true" />
+                <button className="bar-button" type="button" onClick={() => void openLessons()} title="Reopen an earlier lesson">
+                  <Icon name="bookmark" />
+                  <span>Lessons</span>
+                </button>
+                <button className="bar-button" type="button" onClick={() => setInviteOpen(true)} title="Show the invite link and QR code">
+                  <Icon name="share" />
+                  <span>Invite</span>
+                </button>
+                <button
+                  className="bar-button"
+                  type="button"
+                  onClick={() => void openAqaChemistryBooklet()}
+                  disabled={pdfLoading}
+                  title="Open the saved AQA Chemistry booklet as an annotatable PDF"
+                >
+                  <Icon name="upload" />
+                  <span>{pdfLoading ? "Opening…" : "AQA PDF"}</span>
+                </button>
+                {referenceTableButton}
+                <button
+                  className="bar-button"
+                  type="button"
+                  disabled={documentKind === "sample"}
+                  onClick={() => openExportDialog()}
+                  title={documentKind === "sample" ? "The sample worksheet is not an exportable PDF" : "Export annotated PDF"}
+                >
+                  <Icon name="download" />
+                  <span>Export</span>
+                </button>
+                <button className="bar-button" type="button" disabled={!canEdit} onClick={clearPage} title="Clear everything on this page">
+                  <Icon name="x" />
+                  <span>Clear</span>
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          <div className="board-bar board-bar--tools" role="toolbar" aria-label="Annotation tools">
+            <div className="board-bar__side">
+              <div className="history-buttons" role="group" aria-label="Undo and redo">
+                <button
+                  className="icon-button"
+                  type="button"
+                  aria-label="Undo"
+                  title="Undo (⌘Z)"
+                  disabled={!canEdit || history.length === 0}
+                  onClick={undo}
+                >
+                  <Icon name="undo" />
+                </button>
+                <button
+                  className="icon-button"
+                  type="button"
+                  aria-label="Redo"
+                  title="Redo (⇧⌘Z)"
+                  disabled={!canEdit || future.length === 0}
+                  onClick={redo}
+                >
+                  <Icon name="redo" />
+                </button>
+              </div>
+            </div>
+
+            <div className="board-bar__center tool-selector tool-selector--inline" role="group" aria-label="Tools">
+              <ToolButton compact shortcut="P" active={visibleTool === "pen"} label="Pen" name="pen" disabled={!canEdit} onClick={() => setActiveTool("pen")} />
+              <ToolButton compact shortcut="E" active={visibleTool === "eraser"} label="Eraser" name="eraser" disabled={!canEdit} onClick={() => setActiveTool("eraser")} />
+              <ToolButton compact shortcut="H" active={visibleTool === "highlighter"} label="Highlighter" name="highlighter" disabled={!canEdit} onClick={() => setActiveTool("highlighter")} />
+              <ToolButton compact shortcut="S" active={visibleTool === "shape"} label="Shapes" name="shapes" disabled={!canEdit} onClick={() => setActiveTool("shape")} />
+              <ToolButton compact shortcut="V" active={visibleTool === "select"} label="Lasso" name="lasso" onClick={() => setActiveTool("select")} />
+              <ToolButton compact shortcut="T" active={visibleTool === "text"} label="Text" name="text" disabled={!canEdit} onClick={() => setActiveTool("text")} />
+              {role === "tutor" ? (
+                <ToolButton compact shortcut="L" active={visibleTool === "laser"} label="Laser" name="laser" disabled={!canEdit} onClick={() => setActiveTool("laser")} />
               ) : null}
             </div>
 
-            <div className="tool-selector tool-selector--inline" role="group" aria-label="Annotation tools">
-              <ToolButton compact shortcut="V" active={visibleTool === "select"} label="Select" name="lasso" onClick={() => setActiveTool("select")} />
-              <ToolButton compact shortcut="T" active={visibleTool === "text"} label="Text" name="text" disabled={!canEdit} onClick={() => setActiveTool("text")} />
-              <ToolButton compact shortcut="P" active={visibleTool === "pen"} label="Pen" name="pen" disabled={!canEdit} onClick={() => setActiveTool("pen")} />
-              <ToolButton compact shortcut="S" active={visibleTool === "shape"} label="Shapes" name="shapes" disabled={!canEdit} onClick={() => setActiveTool("shape")} />
-              <ToolButton compact shortcut="H" active={visibleTool === "highlighter"} label="Highlight" name="highlighter" disabled={!canEdit} onClick={() => setActiveTool("highlighter")} />
-              <ToolButton compact shortcut="E" active={visibleTool === "eraser"} label="Erase" name="eraser" disabled={!canEdit} onClick={() => setActiveTool("eraser")} />
-              <ToolButton compact shortcut="L" active={visibleTool === "laser"} label="Laser" name="laser" disabled={!canEdit || role === "student"} onClick={() => setActiveTool("laser")} />
-            </div>
-
-            <div className="toolbar-context" aria-label="Tool options">
+            <div className="board-bar__side board-bar__side--end toolbar-context" aria-label="Tool options">
               {visibleTool === "pen" ? (
-                <>
-                  <div className="ink-options" aria-label="Pen thickness">
-                    {[0.0025, 0.0045, 0.007].map((width) => (
-                      <button
-                        key={width}
-                        className={`ink-width ${inkWidth === width ? "ink-width--active" : ""}`}
-                        type="button"
-                        aria-label={`Pen width ${width}`}
-                        aria-pressed={inkWidth === width}
-                        disabled={!canEdit}
-                        onClick={() => setInkWidth(width)}
-                      >
-                        <span style={{ width: `${Math.max(5, width * 1000)}px`, height: `${Math.max(2, width * 600)}px` }} />
-                      </button>
-                    ))}
-                  </div>
-                  <label className="toolbar-range" title="Custom pen width">
-                    <span>Size</span>
-                    <input
-                      className="toolbar-slider"
-                      type="range"
-                      min="0.0015"
-                      max="0.016"
-                      step="0.001"
-                      value={inkWidth}
-                      onChange={(event) => setInkWidth(Number(event.target.value))}
+                <div className="ink-options" aria-label="Pen thickness">
+                  {[0.0025, 0.0045, 0.007].map((width) => (
+                    <button
+                      key={width}
+                      className={`ink-width ${Math.abs(inkWidth - width) < 0.0002 ? "ink-width--active" : ""}`}
+                      type="button"
+                      aria-label={`Pen width ${width}`}
+                      aria-pressed={Math.abs(inkWidth - width) < 0.0002}
                       disabled={!canEdit}
-                    />
-                  </label>
-                  <label
-                    className="toolbar-toggle"
-                    title="Scribble quickly over ink or text to erase it"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={scribbleEraseEnabled}
-                      onChange={(event) => setScribbleEraseEnabled(event.target.checked)}
-                    />
-                    <span>Scribble erase</span>
-                  </label>
-                  <label
-                    className="toolbar-toggle"
-                    title="Smooth out wobble and pixel steps in handwriting"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={smoothingEnabled}
-                      onChange={(event) => setSmoothingEnabled(event.target.checked)}
-                    />
-                    <span>Smooth</span>
-                  </label>
-                </>
+                      onClick={() => setInkWidth(width)}
+                    >
+                      <span style={{ width: `${Math.max(5, width * 1000)}px`, height: `${Math.max(2, width * 600)}px` }} />
+                    </button>
+                  ))}
+                </div>
               ) : null}
               {visibleTool === "shape" ? (
-                <>
-                  <div className="eraser-modes" role="group" aria-label="Shape">
-                    {([
-                      ["arrow", "Arrow"],
-                      ["line", "Line"],
-                      ["rect", "Box"],
-                      ["ellipse", "Circle"],
-                    ] as const).map(([kind, label]) => (
-                      <button
-                        key={kind}
-                        className={shapeKind === kind ? "eraser-mode--active" : ""}
-                        type="button"
-                        aria-pressed={shapeKind === kind}
-                        onClick={() => setShapeKind(kind)}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                  <label className="toolbar-range" title="Line thickness">
-                    <span>Size</span>
-                    <input
-                      className="toolbar-slider"
-                      type="range"
-                      min="0.0015"
-                      max="0.016"
-                      step="0.001"
-                      value={inkWidth}
-                      onChange={(event) => setInkWidth(Number(event.target.value))}
-                      disabled={!canEdit}
-                    />
-                  </label>
-                  <span className="toolbar-hint">⇧ for straight / square</span>
-                </>
+                <div className="eraser-modes shape-kinds" role="group" aria-label="Shape">
+                  {([
+                    ["arrow", "Arrow", "↗"],
+                    ["line", "Line", "╱"],
+                    ["rect", "Box", "□"],
+                    ["ellipse", "Circle", "○"],
+                  ] as const).map(([kind, label, glyph]) => (
+                    <button
+                      key={kind}
+                      className={shapeKind === kind ? "eraser-mode--active" : ""}
+                      type="button"
+                      aria-label={label}
+                      title={label}
+                      aria-pressed={shapeKind === kind}
+                      onClick={() => setShapeKind(kind)}
+                    >
+                      {glyph}
+                    </button>
+                  ))}
+                </div>
               ) : null}
               {visibleTool === "highlighter" ? (
                 <label className="toolbar-range" title="Highlighter width">
-                  <span>Highlighter</span>
+                  <span>Width</span>
                   <input
                     className="toolbar-slider"
                     type="range"
@@ -5630,7 +5712,7 @@ export default function TutoringBoard() {
                       aria-pressed={eraserMode === "standard"}
                       onClick={() => setEraserMode("standard")}
                     >
-                      Circle
+                      Rub out
                     </button>
                     <button
                       className={eraserMode === "stroke" ? "eraser-mode--active" : ""}
@@ -5638,7 +5720,7 @@ export default function TutoringBoard() {
                       aria-pressed={eraserMode === "stroke"}
                       onClick={() => setEraserMode("stroke")}
                     >
-                      Stroke
+                      Whole stroke
                     </button>
                   </div>
                   <label className="toolbar-range" title="Eraser size">
@@ -5664,7 +5746,7 @@ export default function TutoringBoard() {
                     aria-pressed={laserMode === "line"}
                     onClick={() => setLaserMode("line")}
                   >
-                    Line tracing
+                    Trail
                   </button>
                   <button
                     className={laserMode === "dot" ? "laser-mode--active" : ""}
@@ -5678,9 +5760,7 @@ export default function TutoringBoard() {
               ) : null}
               {visibleTool === "select" && !textOptionsVisible ? (
                 <span className="toolbar-hint">
-                  {selectedIds.length > 0
-                    ? "Selected · drag to move"
-                    : "Tap ink, text or a photo to select · double-click text to edit"}
+                  {selectedIds.length > 0 ? "Drag to move" : "Tap ink, text or a photo to select"}
                 </span>
               ) : null}
               {textOptionsVisible ? (
@@ -5710,9 +5790,6 @@ export default function TutoringBoard() {
                   </button>
                 </div>
               ) : null}
-              {visibleTool === "text" && !textOptionsHasSelection ? (
-                <span className="toolbar-hint">Click the page to add text</span>
-              ) : null}
               {visibleTool === "pen" || visibleTool === "highlighter" || visibleTool === "shape" || textOptionsVisible ? (
                 <div className="ink-options" aria-label="Ink colour">
                   {["#111111", "#0e8a5c", "#386b8c", "#d34e4e", "#d69a2d", "#242826"].map((color) => (
@@ -5733,57 +5810,59 @@ export default function TutoringBoard() {
                   ))}
                 </div>
               ) : null}
-            </div>
-
-            <div className="toolbar-group toolbar-group--history">
-              <button
-                className="icon-button"
-                type="button"
-                aria-label="Undo"
-                disabled={!canEdit || history.length === 0}
-                onClick={undo}
-              >
-                <Icon name="undo" />
-              </button>
-              <button
-                className="icon-button"
-                type="button"
-                aria-label="Redo"
-                disabled={!canEdit || future.length === 0}
-                onClick={redo}
-              >
-                <Icon name="redo" />
-              </button>
-              <span className="toolbar-separator" aria-hidden="true" />
-              <button className="icon-button" type="button" aria-label="Zoom out" title="Zoom out" disabled={isFollowing && followZoom <= 1.001} onClick={() => (isFollowing ? zoomFollowView(1 / 1.25) : setZoom((current) => Math.max(0.7, Number((current - 0.1).toFixed(2)))))}>
-                <Icon name="minus" />
-              </button>
-              <span className="zoom-label mono" title={isFollowing ? "Your zoom on top of the tutor's view" : undefined}>{Math.round((isFollowing ? followZoom : zoom) * 100)}%</span>
-              <button className="icon-button" type="button" aria-label="Zoom in" title="Zoom in" disabled={isFollowing && followZoom >= FOLLOW_MAX_ZOOM - 0.001} onClick={() => (isFollowing ? zoomFollowView(1.25) : setZoom((current) => Math.min(1.6, Number((current + 0.1).toFixed(2)))))}>
-                <Icon name="plus" />
-              </button>
-              {role === "tutor" ? (
-                <>
-                  <button className="toolbar-button toolbar-button--action" type="button" disabled={!canEdit} onClick={clearPage} title="Clear current page">
-                    <Icon name="x" />
-                    <span>Clear</span>
+              {visibleTool === "pen" || visibleTool === "shape" ? (
+                <div className="tool-menu" ref={toolMenuRef}>
+                  <button
+                    className={`icon-button ${toolMenuOpen ? "icon-button--active" : ""}`}
+                    type="button"
+                    aria-label={visibleTool === "pen" ? "Pen settings" : "Shape settings"}
+                    title={visibleTool === "pen" ? "Pen settings" : "Shape settings"}
+                    aria-expanded={toolMenuOpen}
+                    onClick={() => setToolMenuOpen((open) => !open)}
+                  >
+                    <Icon name="more" />
                   </button>
-                  <button className="toolbar-button toolbar-button--action" type="button" disabled={documentKind === "sample"} onClick={() => openExportDialog()} title={documentKind === "sample" ? "The sample worksheet is not an exportable PDF" : "Export annotated PDF"}>
-                    <Icon name="download" />
-                    <span>Export PDF</span>
-                  </button>
-                </>
-              ) : (
-                <button
-                  className="toolbar-button toolbar-button--join"
-                  type="button"
-                  aria-expanded={joinPromptVisible}
-                  onClick={() => setJoinPromptVisible((visible) => !visible)}
-                  title="Enter a session code to reconnect or join a different lesson"
-                >
-                  <span>{connectionStatus === "connected" ? "Change code" : "Reconnect"}</span>
-                </button>
-              )}
+                  {toolMenuOpen ? (
+                    <div className="tool-menu__panel" role="group" aria-label="Tool settings">
+                      <label className="toolbar-range" title="Line thickness">
+                        <span>Size</span>
+                        <input
+                          className="toolbar-slider"
+                          type="range"
+                          min="0.0015"
+                          max="0.016"
+                          step="0.0005"
+                          value={inkWidth}
+                          onChange={(event) => setInkWidth(Number(event.target.value))}
+                          disabled={!canEdit}
+                        />
+                      </label>
+                      {visibleTool === "pen" ? (
+                        <>
+                          <label className="toolbar-toggle" title="Scribble quickly over ink or text to erase it">
+                            <input
+                              type="checkbox"
+                              checked={scribbleEraseEnabled}
+                              onChange={(event) => setScribbleEraseEnabled(event.target.checked)}
+                            />
+                            <span>Scribble to erase</span>
+                          </label>
+                          <label className="toolbar-toggle" title="Smooth out wobble and pixel steps in handwriting">
+                            <input
+                              type="checkbox"
+                              checked={smoothingEnabled}
+                              onChange={(event) => setSmoothingEnabled(event.target.checked)}
+                            />
+                            <span>Smooth strokes</span>
+                          </label>
+                        </>
+                      ) : (
+                        <span className="toolbar-hint">Hold ⇧ for straight lines and squares</span>
+                      )}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           </div>
 
@@ -5844,7 +5923,11 @@ export default function TutoringBoard() {
             ) : null}
             <div
               className={`paper-stack ${isFollowing ? "paper-stack--follow" : ""}`}
-              style={{ transform: paperStackTransform }}
+              style={
+                isFollowing
+                  ? { transform: paperStackTransform }
+                  : ({ "--paper-width": `${boardPageWidth}px` } as CSSProperties)
+              }
             >
               {pageEntries.map((page) => {
                 const pageAnnotations = annotations.filter(

@@ -3717,3 +3717,313 @@ label:focus-within {
     display: none;
   }
 }
+
+/* Board zoom resizes the pages (rather than scaling the whole stack from
+   its top), so zooming keeps your place and the stage scrolls both ways. */
+.canvas-stage:not(.canvas-stage--follow) {
+  overflow-x: auto;
+  touch-action: pan-x pan-y;
+}
+
+.paper-stack:not(.paper-stack--follow) {
+  align-self: flex-start;
+  max-width: none;
+  min-width: 100%;
+  width: var(--paper-width, 100%);
+}
+
+.paper-stack:not(.paper-stack--follow) .paper-page {
+  width: var(--paper-width, min(100%, 730px));
+}
+
+/* ---------------------------------------------------------------------
+   Board bars, laid out like GoodNotes: tabs on top, then (tutor only) a
+   pages-and-lesson row, then the tool row with undo/redo on the left,
+   the tools centred and the active tool's options on the right.
+   Sized by the board's own width, since the tutor's side panels narrow it.
+   --------------------------------------------------------------------- */
+.board-main {
+  container-name: board;
+  container-type: inline-size;
+}
+
+.board-bar {
+  align-items: center;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  justify-content: space-between;
+  min-height: 44px;
+  padding: 4px 12px;
+}
+
+.board-bar--nav {
+  background: #161617;
+  min-height: 40px;
+}
+
+.board-bar__side,
+.board-bar__center {
+  align-items: center;
+  display: flex;
+  flex: 0 0 auto;
+  gap: 6px;
+  min-width: 0;
+}
+
+.board-bar__side--end {
+  justify-content: flex-end;
+  margin-left: auto;
+}
+
+.board-bar__side--end:empty {
+  display: none;
+}
+
+/* Wide enough: centre the tools exactly, like GoodNotes. */
+@container board (min-width: 1000px) {
+  .board-bar--tools {
+    column-gap: 12px;
+    display: grid;
+    grid-template-columns: minmax(max-content, 1fr) auto minmax(max-content, 1fr);
+  }
+
+  .board-bar--tools .board-bar__side--end:empty {
+    display: flex;
+  }
+}
+
+@container board (max-width: 1180px) {
+  .board-bar--nav .bar-button:not(.bar-button--accent) span,
+  .document-tabbar__actions .bar-button span {
+    display: none;
+  }
+
+  .board-bar--nav .bar-button {
+    padding: 0 7px;
+  }
+}
+
+.board-bar .toolbar-separator {
+  height: 20px;
+  margin-inline: 2px;
+}
+
+.board-bar .toolbar-context {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  gap: 10px;
+}
+
+/* Compact text-and-icon buttons for the nav row. */
+.bar-button {
+  align-items: center;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  color: var(--muted);
+  cursor: pointer;
+  display: inline-flex;
+  flex: 0 0 auto;
+  font-family: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.6rem;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px;
+  white-space: nowrap;
+}
+
+.bar-button:hover:not(:disabled),
+.bar-button--active {
+  background: var(--surface-raised);
+  color: var(--foreground);
+}
+
+.bar-button--active {
+  color: var(--accent);
+}
+
+.bar-button--accent {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  color: var(--accent);
+}
+
+.bar-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.3;
+}
+
+.bar-button svg {
+  height: 16px;
+  width: 16px;
+}
+
+.board-bar .icon-button,
+.document-tabbar .icon-button {
+  border-radius: 7px;
+}
+
+.page-nav,
+.zoom-controls,
+.history-buttons {
+  align-items: center;
+  display: flex;
+  flex: 0 0 auto;
+  gap: 2px;
+}
+
+.page-nav .page-count {
+  justify-content: center;
+  min-width: 52px;
+}
+
+.zoom-controls .zoom-label {
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+  min-width: 42px;
+  padding: 4px 2px;
+  text-align: center;
+}
+
+.zoom-controls .zoom-label:hover {
+  background: var(--surface-raised);
+  color: var(--foreground);
+}
+
+.history-buttons .icon-button {
+  height: 36px;
+  width: 38px;
+}
+
+.history-buttons .icon-button svg {
+  height: 20px;
+  width: 20px;
+}
+
+/* Tools: evenly spaced icons with a soft rounded highlight. */
+.board-bar--tools .tool-selector {
+  gap: 6px;
+}
+
+.board-bar--tools .board-tool--compact {
+  border: 0;
+  border-radius: 9px;
+  height: 36px;
+  min-width: 0;
+  padding: 0;
+  width: 42px;
+}
+
+.board-bar--tools .board-tool svg {
+  height: 21px;
+  width: 21px;
+}
+
+.board-bar--tools .board-tool--active {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent);
+}
+
+.board-bar .eraser-modes button,
+.board-bar .laser-modes button {
+  border-radius: 6px;
+}
+
+.board-bar .toolbar-range {
+  flex: 0 0 auto;
+  width: 130px;
+}
+
+/* Pen / shape settings pop down from the ⋯ button. */
+.tool-menu {
+  position: relative;
+}
+
+.tool-menu__panel {
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 14px;
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  width: 210px;
+  z-index: 40;
+}
+
+.tool-menu__panel .toolbar-range {
+  width: 100%;
+}
+
+.tool-menu__panel .toolbar-toggle {
+  font-size: 0.62rem;
+}
+
+.document-tabbar__actions .page-nav,
+.document-tabbar__actions .zoom-controls {
+  margin-right: 4px;
+}
+
+@container board (max-width: 520px) {
+  .board-bar {
+    padding-inline: 6px;
+  }
+
+  .board-bar--tools .tool-selector {
+    gap: 1px;
+  }
+
+  .board-bar--tools .board-tool--compact {
+    width: 36px;
+  }
+}
+
+.shape-kinds button {
+  font-family: inherit;
+  font-size: 0.95rem;
+  line-height: 1;
+  min-width: 32px;
+  padding: 5px 0;
+}
+
+/* The tab row's right side is small now, so keep tabs and status on one
+   line down to phone width. */
+@media (max-width: 1100px) and (min-width: 641px) {
+  .document-tabbar {
+    flex-wrap: nowrap;
+  }
+
+  .document-tabbar__tabs {
+    flex-basis: auto;
+  }
+
+  .document-tabbar__actions {
+    padding-bottom: 0;
+  }
+}
+
+.board-bar .ink-options {
+  gap: 1px;
+}
+
+.board-bar .ink-color,
+.board-bar .ink-width {
+  width: 25px;
+}
+
+.board-bar .toolbar-context .toolbar-range {
+  width: 104px;
+}
+
+.board-bar .toolbar-context {
+  gap: 8px;
+}
