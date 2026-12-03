@@ -2986,7 +2986,14 @@ export default function TutoringBoard() {
           // Saved from an earlier lesson? Open it without downloading again.
           // (`?nocache` skips this, for testing transfers between two tabs.)
           const skipSaved = new URLSearchParams(window.location.search).has("nocache");
-          void (skipSaved ? Promise.resolve(undefined) : loadFile(`${name}:${size}`))
+          // Never wait long on local storage (it can hang in some Safari versions).
+          const saved = skipSaved
+            ? Promise.resolve(undefined)
+            : Promise.race([
+                loadFile(`${name}:${size}`),
+                new Promise<undefined>((resolve) => window.setTimeout(() => resolve(undefined), 1500)),
+              ]);
+          void saved
             .catch(() => undefined)
             .then((saved) => {
               if (cancelled || incomingPdfRef.current?.documentId !== documentId) return;

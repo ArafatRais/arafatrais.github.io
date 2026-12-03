@@ -67,7 +67,7 @@ type SyncOptions = {
  * Files travel outside the Yjs document, as numbered pieces the receiver
  * can re-request individually. A dropped piece costs one piece, not the file.
  */
-const FILE_PART_BYTES = 64 * 1024;
+const FILE_PART_BYTES = 12 * 1024;
 const FILE_RETRY_MS = 8000;
 
 type FileRequest = { fileId: string; missing: number[] | null };
@@ -109,7 +109,11 @@ const MESSAGE_UPDATE = 1;
 // into parts. Trystero drops any single message that takes over two minutes,
 // which a big file on a slow connection easily does, and the failure is silent.
 const MESSAGE_PART = 2;
-const PART_BYTES = 192 * 1024;
+// Trystero sends messages up to 16 KB inline; anything larger goes through a
+// separate bulk protocol (offer, permission, wide chunks) that failed between
+// some real devices (notably iPad Safari) while small messages kept working.
+// So every message stays inline: big ones are split into 12 KB parts.
+const PART_BYTES = 12 * 1024;
 const PART_HEADER = 13;
 const STALLED_TRANSFER_MS = 20000;
 const RTC_ORIGIN = Symbol("tutoring-webrtc");
