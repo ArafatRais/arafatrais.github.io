@@ -3689,3 +3689,31 @@ label:focus-within {
   font-weight: 600;
   padding: 6px 12px;
 }
+
+/* Connection status and view switch live at the end of the tab row now
+   that the board has no page header. */
+.document-tabbar__status {
+  border-left: 1px solid var(--line);
+  font-size: 0.58rem;
+  gap: 6px;
+  margin-left: 6px;
+  padding: 0 4px 0 10px;
+  white-space: nowrap;
+}
+
+.document-tabbar__actions .role-switch {
+  flex: 0 0 auto;
+  margin-left: 4px;
+  padding: 2px;
+}
+
+.document-tabbar__actions .role-switch button {
+  font-size: 0.62rem;
+  padding: 4px 8px;
+}
+
+@media (max-width: 480px) {
+  .document-tabbar__status > span:last-child {
+    display: none;
+  }
+}

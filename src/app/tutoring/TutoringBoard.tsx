@@ -1,7 +1,6 @@
 "use client";
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import Link from "next/link";
 import qrcode from "qrcode-generator";
 import type {
   ChangeEvent,
@@ -5107,58 +5106,10 @@ export default function TutoringBoard() {
             : "Waiting for student";
   const showDetails = role === "tutor" && detailsVisible;
   const documentTabs = openDocuments;
-  const boardHeader = (
-    <header className="board-header">
-      <div className="board-header__left">
-        <Link className="back-link" href="/" aria-label="Back to tools">
-          <Icon name="chevron-left" />
-          <span>Tools</span>
-        </Link>
-        <span className="header-divider" aria-hidden="true" />
-        <div className="board-header__title">
-          <span className="eyebrow">TEACHING INSTRUMENT / 01</span>
-          <h1>Live tutoring board</h1>
-        </div>
-      </div>
-      <div className="board-header__right">
-        <span
-          className="header-status"
-          title={connectionDescription}
-          aria-label={`Connection status: ${connectionLabel}. ${connectionDescription}`}
-        >
-          <span
-            className={`status-dot ${connectionStatus === "offline" ? "status-dot--offline" : connectionStatus === "connected" ? "" : "status-dot--waiting"}`}
-          />
-          <span>{connectionLabel}</span>
-        </span>
-        <div className="role-switch" role="group" aria-label="Switch board view">
-          <button
-            className={role === "tutor" ? "role-switch__active" : ""}
-            type="button"
-            aria-pressed={role === "tutor"}
-            disabled={role === "student" && !rolePreviewActive}
-            title={role === "student" && !rolePreviewActive ? "Tutor controls are only available in the tutor workspace" : "Switch to tutor view"}
-            onClick={() => switchRole("tutor")}
-          >
-            Tutor
-          </button>
-          <button
-            className={role === "student" ? "role-switch__active" : ""}
-            type="button"
-            aria-pressed={role === "student"}
-            onClick={() => switchRole("student")}
-          >
-            Student
-          </button>
-        </div>
-      </div>
-    </header>
-  );
 
   if (isUnjoinedStudent) {
     return (
       <main className="board-shell join-shell">
-        {boardHeader}
         <section className="join-gate" aria-label="Join tutoring session">
           <span className="eyebrow">STUDENT VIEW</span>
           <h1>Join your tutoring board</h1>
@@ -5183,7 +5134,6 @@ export default function TutoringBoard() {
 
   return (
     <main className="board-shell">
-      {boardHeader}
       <div className={`board-layout ${showDetails ? "" : "board-layout--focused"}`}>
         {showDetails ? (
         <aside className="board-sidebar">
@@ -5447,6 +5397,38 @@ export default function TutoringBoard() {
                 <Icon name="table" />
                 <span>AQA table</span>
               </button>
+              <span
+                className="header-status document-tabbar__status"
+                title={connectionDescription}
+                aria-label={`Connection status: ${connectionLabel}. ${connectionDescription}`}
+              >
+                <span
+                  className={`status-dot ${connectionStatus === "offline" ? "status-dot--offline" : connectionStatus === "connected" ? "" : "status-dot--waiting"}`}
+                />
+                <span>{connectionLabel}</span>
+              </span>
+              {role === "tutor" || rolePreviewActive ? (
+                <div className="role-switch" role="group" aria-label="Switch board view">
+                  <button
+                    className={role === "tutor" ? "role-switch__active" : ""}
+                    type="button"
+                    aria-pressed={role === "tutor"}
+                    disabled={role === "student" && !rolePreviewActive}
+                    title={role === "student" && !rolePreviewActive ? "Tutor controls are only available in the tutor workspace" : "Switch to tutor view"}
+                    onClick={() => switchRole("tutor")}
+                  >
+                    Tutor
+                  </button>
+                  <button
+                    className={role === "student" ? "role-switch__active" : ""}
+                    type="button"
+                    aria-pressed={role === "student"}
+                    onClick={() => switchRole("student")}
+                  >
+                    Student
+                  </button>
+                </div>
+              ) : null}
             </div>
           </div>
           <div className="workspace-toolbar" role="toolbar" aria-label="Document and annotation tools">
