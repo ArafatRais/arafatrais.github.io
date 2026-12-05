@@ -14,6 +14,8 @@ import type {
 } from "react";
 import type * as Y from "yjs";
 import { createPeerSync } from "./peerSync";
+import { isPowerPointFile, readPowerPoint, type Deck } from "./pptx";
+import { SlideView, slideClicks } from "./SlideView";
 import {
   createStudentCode,
   deleteLesson,
@@ -39,7 +41,10 @@ type PaperMeta = { style: PaperStyle; pages: number };
 type EraserMode = "standard" | "stroke";
 type LaserMode = "line" | "dot";
 type Role = "tutor" | "student";
-type DocumentKind = "sample" | "blank" | "pdf";
+type DocumentKind = "sample" | "blank" | "pdf" | "slides";
+
+const PPTX_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+const fileTypeFor = (name: string) => (isPowerPointFile(name) ? PPTX_TYPE : "application/pdf");
 type ConnectionStatus = "starting" | "pairing" | "connected" | "offline";
 type StudentViewMode = "follow" | "free";
 
@@ -204,6 +209,8 @@ type OpenDocument = {
   name: string;
   file?: File;
   document?: PdfDocument;
+  /** A PowerPoint deck, read in the browser. */
+  deck?: Deck;
   pageCount: number;
 };
 
@@ -1167,6 +1174,11 @@ export default function TutoringBoard() {
   const [textFontSize, setTextFontSize] = useState(0.026);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
+  // Slides: how many animation clicks of the current slide have played.
+  const [slideStep, setSlideStep] = useState(0);
+  const [incomingIsSlides, setIncomingIsSlides] = useState(false);
+  const slideStepRef = useRef(0);
+  const followLockedRef = useRef(false);
   const [toolMenuOpen, setToolMenuOpen] = useState(false);
   const toolMenuRef = useRef<HTMLDivElement>(null);
   // Student follow view: the tutor's visible area, plus the student's own
@@ -1686,6 +1698,105 @@ export default function TutoringBoard() {
     [publishPdf, registerOpenDocument, renderPdfPage, renderPdfPages],
   );
 
+  /** Put an already-read deck on the board at `page`, with `step` clicks played. */
+  const showSlidesDocument = useCallback((document: OpenDocument, page: number, step: number) => {
+    const deck = document.deck;
+    if (!deck) return;
+    pdfDocumentRef.current = null;
+    pdfFileRef.current = document.file ?? null;
+    setPdfFile(document.file ?? null);
+    pendingBlankDocumentRef.current = null;
+    setDocumentKind("slides");
+    setDocumentName(document.name);
+    setActiveDocumentId(document.id);
+    pageCountRef.current = deck.slides.length;
+    setPageCount(deck.slides.length);
+    const previews = deck.slides.map((_, index) => ({
+      page: index + 1,
+      src: "",
+      width: deck.width / 12700,
+      height: deck.height / 12700,
+    }));
+    setPdfPagePreviews(previews);
+    setPaperSize({ width: previews[0].width, height: previews[0].height });
+    setPageNumber(Math.min(deck.slides.length, Math.max(1, page)));
+    slideStepRef.current = step;
+    setSlideStep(step);
+    zoomRef.current = 1;
+    setZoom(1);
+    setSelectedIds([]);
+    setHistory([]);
+    setFuture([]);
+  }, []);
+
+  const loadSlidesFile = useCallback(
+    async (file: File, shareWithPeer: boolean, documentIdHint?: string) => {
+      setPdfLoading(true);
+      setPdfError("");
+      try {
+        debugLog("opening slides", file.name, file.size, "B");
+        const deck = await readPowerPoint(file);
+        const existing = openDocumentsRef.current.find(
+          (item) =>
+            (documentIdHint && item.id === documentIdHint) ||
+            (item.file?.name === file.name && item.file.size === file.size),
+        );
+        const documentId = existing?.id ?? documentIdHint ?? createDocumentId();
+        const nextDocument: OpenDocument = {
+          id: documentId,
+          kind: "slides",
+          name: file.name,
+          file,
+          deck,
+          pageCount: deck.slides.length,
+        };
+        const next = existing
+          ? openDocumentsRef.current.map((item) => (item.id === existing.id ? nextDocument : item))
+          : [...openDocumentsRef.current, nextDocument];
+        openDocumentsRef.current = next;
+        setOpenDocuments(next);
+
+        const session = syncContextRef.current?.session;
+        const sharedPage = Number(session?.get("page"));
+        const sharedStep = Number(session?.get("slideStep"));
+        const joining = !shareWithPeer && session?.get("documentId") === documentId;
+        showSlidesDocument(
+          nextDocument,
+          joining && Number.isInteger(sharedPage) ? sharedPage : 1,
+          joining && Number.isFinite(sharedStep) ? sharedStep : 0,
+        );
+        setAwaitingPdf(false);
+        setNotice(`${file.name} is ready on this board.`);
+
+        if (shareWithPeer) {
+          const context = syncContextRef.current;
+          context?.doc.transact(() => {
+            context.session.set("documentId", documentId);
+            context.session.set("documentKind", "slides");
+            context.session.set("page", 1);
+            context.session.set("slideStep", 0);
+          });
+          void publishPdf(file, documentId);
+        }
+      } catch (error) {
+        debugLog("could not open slides:", error instanceof Error ? `${error.name}: ${error.message}` : error);
+        setPdfError("These slides could not be opened. Try saving them again as a .pptx file.");
+      } finally {
+        setPdfLoading(false);
+      }
+    },
+    [publishPdf, showSlidesDocument],
+  );
+
+  /** Open a shared file: a PowerPoint deck or a PDF. */
+  const loadDocumentFile = useCallback(
+    (file: File, shareWithPeer: boolean, documentIdHint?: string) =>
+      isPowerPointFile(file.name)
+        ? loadSlidesFile(file, shareWithPeer, documentIdHint)
+        : loadPdfFile(file, shareWithPeer, documentIdHint),
+    [loadPdfFile, loadSlidesFile],
+  );
+
   const openAqaChemistryBooklet = async () => {
     if (role !== "tutor") return;
 
@@ -1786,6 +1897,19 @@ export default function TutoringBoard() {
       void publishPdf(document.file, document.id);
       return;
     }
+    if (document.kind === "slides" && document.deck && document.file) {
+      const startPage = Math.min(document.pageCount, Math.max(1, place.page));
+      showSlidesDocument(document, startPage, 0);
+      const context = syncContextRef.current;
+      context?.doc.transact(() => {
+        context.session.set("documentId", document.id);
+        context.session.set("documentKind", "slides");
+        context.session.set("page", startPage);
+        context.session.set("slideStep", 0);
+      });
+      void publishPdf(document.file, document.id);
+      return;
+    }
     if (document.kind === "sample" || document.kind === "blank") {
       setActiveDocumentId(document.id);
       setDocumentKind(document.kind);
@@ -1815,7 +1939,7 @@ export default function TutoringBoard() {
     }
     if (document.file) {
       pendingBlankDocumentRef.current = null;
-      void loadPdfFile(document.file, true, document.id);
+      void loadDocumentFile(document.file, true, document.id);
     }
   };
 
@@ -1889,7 +2013,7 @@ export default function TutoringBoard() {
   const collectWorkspace = async (): Promise<WorkspaceData> => {
     const documents = await Promise.all(
       openDocumentsRef.current.map(async (document) => {
-        if (document.kind !== "pdf" || !document.file) {
+        if ((document.kind !== "pdf" && document.kind !== "slides") || !document.file) {
           return { id: document.id, kind: document.kind, name: document.name };
         }
         const fileKey = fileKeyFor(document.file);
@@ -1924,7 +2048,7 @@ export default function TutoringBoard() {
       const student = loadStudents().find((candidate) => candidate.code === room);
       const documentNames = data.documents
         .filter((document) => document.kind !== "sample")
-        .map((document) => document.name.replace(/\.pdf$/i, ""));
+        .map((document) => document.name.replace(/\.(pdf|pptx)$/i, ""));
       await saveLesson({
         ...data,
         id,
@@ -1944,15 +2068,15 @@ export default function TutoringBoard() {
   const applyWorkspace = async (data: WorkspaceData, publish: boolean) => {
     const documents: OpenDocument[] = [];
     for (const stored of data.documents) {
-      if (stored.kind === "pdf") {
+      if (stored.kind === "pdf" || stored.kind === "slides") {
         const blob = stored.fileKey ? await loadFile(stored.fileKey).catch(() => undefined) : undefined;
         if (!blob) continue;
         if (stored.fileKey) savedFilesRef.current.add(stored.fileKey);
         documents.push({
           id: stored.id,
-          kind: "pdf",
+          kind: stored.kind,
           name: stored.name,
-          file: new File([blob], stored.name, { type: "application/pdf" }),
+          file: new File([blob], stored.name, { type: fileTypeFor(stored.name) }),
           pageCount: 1,
         });
       } else {
@@ -2291,7 +2415,7 @@ export default function TutoringBoard() {
     const stage = stageRef.current;
     if (!stage) return;
     const blockWheel = (event: globalThis.WheelEvent) => {
-      const following = roleRef.current === "student" && studentViewModeRef.current === "follow";
+      const following = followLockedRef.current;
       if (event.ctrlKey || event.metaKey || following) event.preventDefault();
     };
     const blockPinch = (event: globalThis.TouchEvent) => {
@@ -2358,6 +2482,9 @@ export default function TutoringBoard() {
 
     const boundedPage = Math.min(pageCountRef.current, Math.max(1, nextPage));
     setPageNumber(boundedPage);
+    // A new slide starts before its first click.
+    slideStepRef.current = 0;
+    setSlideStep(0);
     window.requestAnimationFrame(() => {
       pageElementsRef.current.get(boundedPage)?.scrollIntoView({
         behavior: "auto",
@@ -2377,6 +2504,7 @@ export default function TutoringBoard() {
         context.session.set("documentId", activeDocumentIdRef.current);
         context.session.set("documentKind", activeDocument?.kind ?? "sample");
         context.session.set("page", boundedPage);
+        context.session.set("slideStep", 0);
       });
       scheduleTutorViewportSync();
     }
@@ -2423,6 +2551,62 @@ export default function TutoringBoard() {
     setFollowPan({ x: 0, y: 0 });
   };
 
+  /** Slides: play the next animation click, or move to the next slide (and back). */
+  const stepSlides = (direction: 1 | -1) => {
+    const document = openDocumentsRef.current.find((item) => item.id === activeDocumentIdRef.current);
+    const deck = document?.deck;
+    if (!deck) return;
+    if (roleRef.current === "student" && studentViewModeRef.current === "follow") {
+      setNotice("Your tutor moves through the slides while Follow tutor is on.");
+      return;
+    }
+    const slide = deck.slides[pageNumber - 1];
+    if (!slide) return;
+    const clicks = roleRef.current === "student" ? 0 : slideClicks(slide);
+    const step = slideStepRef.current;
+    const setStep = (next: number) => {
+      slideStepRef.current = next;
+      setSlideStep(next);
+      if (roleRef.current === "tutor") syncContextRef.current?.session.set("slideStep", next);
+    };
+    if (direction > 0) {
+      if (step < clicks) setStep(step + 1);
+      else if (pageNumber < deck.slides.length) updatePage(pageNumber + 1);
+      return;
+    }
+    if (step > 0 && clicks > 0) {
+      setStep(Math.min(step, clicks) - 1);
+    } else if (pageNumber > 1) {
+      // Back onto the previous slide as it finished.
+      updatePage(pageNumber - 1);
+      const previous = deck.slides[pageNumber - 2];
+      if (previous && roleRef.current === "tutor") setStep(slideClicks(previous));
+    }
+  };
+  const stepSlidesRef = useRef(stepSlides);
+  useEffect(() => {
+    stepSlidesRef.current = stepSlides;
+  });
+
+  // Arrow keys, Page Up/Down and Space step through slides, as in PowerPoint.
+  useEffect(() => {
+    if (documentKind !== "slides") return;
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      const target = event.target;
+      if (target instanceof Element && target.closest("textarea, input, select, [contenteditable='true'], [role='dialog']")) return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (["ArrowRight", "ArrowDown", "PageDown", " "].includes(event.key)) {
+        event.preventDefault();
+        stepSlidesRef.current(1);
+      } else if (["ArrowLeft", "ArrowUp", "PageUp"].includes(event.key)) {
+        event.preventDefault();
+        stepSlidesRef.current(-1);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [documentKind]);
+
   /**
    * Zoom the board (not in follow view) so the point at `anchor` (client px,
    * default: the middle of the stage) stays put. Zoom resizes the pages
@@ -2459,10 +2643,7 @@ export default function TutoringBoard() {
   };
 
   const handleStageWheel = (event: WheelEvent<HTMLDivElement>) => {
-    if (
-      roleRef.current === "student" &&
-      studentViewModeRef.current === "follow"
-    ) {
+    if (followLockedRef.current) {
       event.preventDefault();
       event.stopPropagation();
       if (event.ctrlKey || event.metaKey) {
@@ -2486,7 +2667,7 @@ export default function TutoringBoard() {
   };
 
   const handleStageScroll = () => {
-    if (roleRef.current === "student" && studentViewModeRef.current === "follow") {
+    if (followLockedRef.current) {
       // The follow view is positioned by transform; never let it scroll.
       const stage = stageRef.current;
       if (stage && (stage.scrollTop !== 0 || stage.scrollLeft !== 0)) {
@@ -2551,20 +2732,12 @@ export default function TutoringBoard() {
 
   const handleStageTouchMove = (event: TouchEvent<HTMLDivElement>) => {
     if (fingersOf(event.touches).length < 2) {
-      if (
-        roleRef.current === "student" &&
-        studentViewModeRef.current === "follow"
-      ) {
-        event.preventDefault();
-      }
+      if (followLockedRef.current) event.preventDefault();
       return;
     }
     if (!panTouchRef.current) return;
     event.preventDefault();
-    if (
-      roleRef.current === "student" &&
-      studentViewModeRef.current === "follow"
-    ) {
+    if (followLockedRef.current) {
       const center = touchCenter(fingersOf(event.touches));
       const distance = touchDistance(fingersOf(event.touches));
       const previous = panTouchRef.current;
@@ -2605,15 +2778,20 @@ export default function TutoringBoard() {
     event.target.value = "";
     if (!file) return;
 
+    if (/\.ppt$/i.test(file.name)) {
+      setPdfError("Old .ppt files can't be opened. Save it as .pptx in PowerPoint or Keynote first.");
+      return;
+    }
     if (
       file.type !== "application/pdf" &&
-      !file.name.toLowerCase().endsWith(".pdf")
+      !file.name.toLowerCase().endsWith(".pdf") &&
+      !isPowerPointFile(file.name)
     ) {
-      setPdfError("Please choose a PDF file.");
+      setPdfError("Please choose a PDF or a PowerPoint (.pptx) file.");
       return;
     }
 
-    void loadPdfFile(file, true);
+    void loadDocumentFile(file, true);
   };
 
   useEffect(() => {
@@ -2739,10 +2917,10 @@ export default function TutoringBoard() {
             if (cancelled) return;
             const incoming = incomingPdfRef.current;
             const name = incoming?.documentId === fileId ? incoming.name : "shared.pdf";
-            const file = new File([blob], name, { type: "application/pdf" });
-            debugLog("PDF arrived", file.size, "B; opening");
+            const file = new File([blob], name, { type: fileTypeFor(name) });
+            debugLog("file arrived", file.size, "B; opening");
             void saveFile(`${name}:${file.size}`, file).catch(() => undefined);
-            void loadPdfFile(file, false, fileId);
+            void loadDocumentFile(file, false, fileId);
           },
         });
         let resolvedSync: PeerSync | null = null;
@@ -2927,7 +3105,7 @@ export default function TutoringBoard() {
                 .map((tab) => {
                   const known = documents.find((document) => document.id === tab.id);
                   if (known) return { ...known, name: tab.name };
-                  if (tab.kind === "pdf") return null; // Appears once its file arrives.
+                  if (tab.kind === "pdf" || tab.kind === "slides") return null; // Appears once its file arrives.
                   return { id: tab.id, kind: tab.kind, name: tab.name, pageCount: 1 } as OpenDocument;
                 })
                 .filter((document): document is OpenDocument => document !== null);
@@ -2948,9 +3126,9 @@ export default function TutoringBoard() {
           );
           if (roleRef.current === "student") {
             setAwaitingPdf(
-              sharedDocumentKind === "pdf" &&
+              (sharedDocumentKind === "pdf" || sharedDocumentKind === "slides") &&
                 !openDocumentsRef.current.some(
-                  (document) => document.id === sharedDocumentId && document.document,
+                  (document) => document.id === sharedDocumentId && (document.document || document.deck),
                 ),
             );
           }
@@ -2983,6 +3161,21 @@ export default function TutoringBoard() {
               openDocumentsRef.current = next;
               return next;
             });
+          }
+
+          if (roleRef.current === "student" && sharedDocumentKind === "slides") {
+            const sharedDocument = openDocumentsRef.current.find(
+              (document) => document.id === sharedDocumentId,
+            );
+            if (sharedDocument?.deck && activeDocumentIdRef.current !== sharedDocumentId) {
+              const sharedPage = Number(syncContext.session.get("page"));
+              const sharedStep = Number(syncContext.session.get("slideStep"));
+              showSlidesDocument(
+                sharedDocument,
+                Number.isInteger(sharedPage) ? sharedPage : 1,
+                Number.isFinite(sharedStep) ? sharedStep : 0,
+              );
+            }
           }
 
           if (roleRef.current === "student" && sharedDocumentKind === "pdf") {
@@ -3055,6 +3248,14 @@ export default function TutoringBoard() {
             sharedPage <= pageCountRef.current
           ) {
             setPageNumber(sharedPage);
+            if (roleRef.current === "student") {
+              const sharedStep = Number(syncContext.session.get("slideStep"));
+              const step = Number.isFinite(sharedStep) ? sharedStep : 0;
+              if (slideStepRef.current !== step) {
+                slideStepRef.current = step;
+                setSlideStep(step);
+              }
+            }
                   if (roleRef.current !== "student" || sharedViewMode !== "follow") {
               window.requestAnimationFrame(() => {
                 pageElementsRef.current.get(sharedPage)?.scrollIntoView({
@@ -3080,8 +3281,9 @@ export default function TutoringBoard() {
           receivedPdfRef.current = signature;
           debugLog("tutor shared", name, size, "B as", documentId.slice(-8));
           incomingPdfRef.current = { documentId, name, size };
+          setIncomingIsSlides(isPowerPointFile(name));
           const known = openDocumentsRef.current.find(
-            (document) => document.id === documentId && document.document,
+            (document) => document.id === documentId && (document.document || document.deck),
           );
           if (known) {
             debugLog("already have this PDF");
@@ -3103,7 +3305,7 @@ export default function TutoringBoard() {
               if (cancelled || incomingPdfRef.current?.documentId !== documentId) return;
               if (saved) {
                 debugLog("opening saved copy");
-                void loadPdfFile(new File([saved], name, { type: "application/pdf" }), false, documentId);
+                void loadDocumentFile(new File([saved], name, { type: fileTypeFor(name) }), false, documentId);
               } else {
                 debugLog("asking tutor for the PDF");
                 syncContext.provider.requestFile(documentId);
@@ -3191,7 +3393,7 @@ export default function TutoringBoard() {
         if (syncContextRef.current === context) syncContextRef.current = null;
       }
     };
-  }, [loadPdfFile, publishPdf, renderPdfPage, renderPdfPages, sessionCode, syncTutorViewport]);
+  }, [loadDocumentFile, publishPdf, renderPdfPage, renderPdfPages, sessionCode, showSlidesDocument, syncTutorViewport]);
 
   useEffect(() => {
     const stage = stageRef.current;
@@ -5018,7 +5220,7 @@ export default function TutoringBoard() {
     setHistory([]);
     setFuture([]);
     const isClosingActivePdf =
-      closingDocument.kind === "pdf" &&
+      (closingDocument.kind === "pdf" || closingDocument.kind === "slides") &&
       activeDocumentIdRef.current === closingDocument.id;
     if (isClosingActivePdf) {
       pdfFileRef.current = null;
@@ -5074,8 +5276,16 @@ export default function TutoringBoard() {
     }
   };
 
+  const activeDeck =
+    documentKind === "slides"
+      ? openDocuments.find((document) => document.id === activeDocumentId)?.deck ?? null
+      : null;
+  // A student browsing freely sees each slide finished; otherwise the tutor's click.
+  const shownSlideStep = role === "student" && studentViewMode === "free" ? Infinity : slideStep;
   const showThumbnails =
-    thumbnailsVisible && documentKind === "pdf" && pdfPagePreviews.length > 1;
+    thumbnailsVisible &&
+    (documentKind === "pdf" || (documentKind === "slides" && Boolean(activeDeck))) &&
+    pdfPagePreviews.length > 1;
   const remoteCursors = Object.entries(remotePresence)
     .filter(([, presence]) => presenceClock - presence.at < 8000)
     .map(([key, presence]) => ({ key, ...presence }));
@@ -5085,7 +5295,7 @@ export default function TutoringBoard() {
       .map((presence) => [presence.editingTextId as string, presence.role]),
   );
   const pageEntries: RenderedPdfPage[] =
-    documentKind === "pdf" && pdfPagePreviews.length > 0
+    (documentKind === "pdf" || documentKind === "slides") && pdfPagePreviews.length > 0
       ? pdfPagePreviews
       : Array.from({ length: documentKind === "blank" ? activePaper.pages : 1 }, (_, index) => ({
           page: index + 1,
@@ -5093,7 +5303,9 @@ export default function TutoringBoard() {
           width: paperSize.width,
           height: paperSize.height,
         }));
-  const isFollowing = role === "student" && studentViewMode === "follow";
+  // Slides are never zoom-followed: each person zooms freely, and only the
+  // slide and its animation step follow the tutor.
+  const isFollowing = role === "student" && studentViewMode === "follow" && documentKind !== "slides";
   const followTarget =
     followView && followView.documentId === activeDocumentId ? followView : null;
   const followPage =
@@ -5106,6 +5318,9 @@ export default function TutoringBoard() {
     ? computeFollowLayout(followArea, stageSize, followAspect, followZoom, followPan)
     : null;
   useEffect(() => {
+    followLockedRef.current = isFollowing;
+  });
+  useEffect(() => {
     followInputsRef.current = isFollowing
       ? { view: followArea, aspect: followAspect, zoom: followZoom, layout: followLayout }
       : null;
@@ -5115,7 +5330,13 @@ export default function TutoringBoard() {
     : undefined;
   // Page width at 100% is the stage's width (up to the page's natural
   // width); zoom multiplies it and the stage scrolls both ways.
-  const basePageWidth = stageSize.width > 0 ? Math.min(FOLLOW_PAGE_WIDTH, stageSize.width - 36) : FOLLOW_PAGE_WIDTH;
+  // Slides fill the screen (one at a time); pages fit the width, up to their natural size.
+  const basePageWidth =
+    stageSize.width <= 0
+      ? FOLLOW_PAGE_WIDTH
+      : activeDeck
+        ? Math.max(200, Math.min(stageSize.width - 28, (stageSize.height - 24) * (activeDeck.width / activeDeck.height)))
+        : Math.min(FOLLOW_PAGE_WIDTH, stageSize.width - 36);
   const boardPageWidth = Math.max(200, basePageWidth * zoom);
   const documentPendingClose = closeDocumentId
     ? openDocuments.find((document) => document.id === closeDocumentId) ?? null
@@ -5152,7 +5373,7 @@ export default function TutoringBoard() {
   const studentLocked = role === "student" && studentViewMode === "follow";
   const pageNav = (
     <div className="page-nav" role="group" aria-label="Pages">
-      {documentKind === "pdf" && pageCount > 1 ? (
+      {(documentKind === "pdf" || documentKind === "slides") && pageCount > 1 ? (
         <button
           className={`icon-button ${thumbnailsVisible ? "icon-button--active" : ""}`}
           type="button"
@@ -5327,10 +5548,10 @@ export default function TutoringBoard() {
             {role === "tutor" ? (
               <label className="upload-button">
                 <Icon name="upload" />
-                <span>{pdfLoading ? "Opening PDF…" : "Open a PDF"}</span>
+                <span>{pdfLoading ? "Opening…" : "Open PDF or slides"}</span>
                 <input
                   type="file"
-                  accept="application/pdf,.pdf"
+                  accept={`application/pdf,.pdf,.pptx,${PPTX_TYPE}`}
                   onChange={handleFileChange}
                 />
               </label>
@@ -5349,6 +5570,8 @@ export default function TutoringBoard() {
                 <small>
                   {documentKind === "pdf"
                     ? `${pageCount} ${pageCount === 1 ? "page" : "pages"}`
+                    : documentKind === "slides"
+                      ? `${pageCount} ${pageCount === 1 ? "slide" : "slides"}`
                     : documentKind === "blank"
                       ? "Blank notes page"
                       : "Starter worksheet"}
@@ -5407,7 +5630,7 @@ export default function TutoringBoard() {
                     <span className="document-tabbar__dot" aria-hidden="true" />
                     <span className="document-tabbar__name">{document.name}</span>
                     <span className="document-tabbar__role">
-                      {document.kind === "blank" ? "NOTES" : document.kind === "pdf" ? "PDF" : "SAMPLE"}
+                      {document.kind === "blank" ? "NOTES" : document.kind === "pdf" ? "PDF" : document.kind === "slides" ? "SLIDES" : "SAMPLE"}
                     </span>
                   </button>
                   {role === "tutor" ? (
@@ -5424,12 +5647,12 @@ export default function TutoringBoard() {
               ))}
               {role === "tutor" ? (
                 <>
-                  <label className="document-tabbar__add" title="Open another PDF">
+                  <label className="document-tabbar__add" title="Open another PDF or PowerPoint">
                     <Icon name="upload" />
-                    <span>PDF</span>
+                    <span>Open</span>
                     <input
                       type="file"
-                      accept="application/pdf,.pdf"
+                      accept={`application/pdf,.pdf,.pptx,${PPTX_TYPE}`}
                       onChange={handleFileChange}
                     />
                   </label>
@@ -5595,9 +5818,15 @@ export default function TutoringBoard() {
                 <button
                   className="bar-button"
                   type="button"
-                  disabled={documentKind === "sample"}
+                  disabled={documentKind === "sample" || documentKind === "slides"}
                   onClick={() => openExportDialog()}
-                  title={documentKind === "sample" ? "The sample worksheet is not an exportable PDF" : "Export annotated PDF"}
+                  title={
+                    documentKind === "sample"
+                      ? "The sample worksheet is not an exportable PDF"
+                      : documentKind === "slides"
+                        ? "Exporting annotated slides isn't available yet"
+                        : "Export annotated PDF"
+                  }
                 >
                   <Icon name="download" />
                   <span>Export</span>
@@ -5879,15 +6108,44 @@ export default function TutoringBoard() {
                   disabled={role === "student" && studentViewMode === "follow"}
                   onClick={() => updatePage(preview.page)}
                 >
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={preview.src} alt="" draggable={false} />
+                  {activeDeck && activeDeck.slides[preview.page - 1] ? (
+                    <span className="page-rail__slide">
+                      <SlideView deck={activeDeck} slide={activeDeck.slides[preview.page - 1]} step={Infinity} animate={false} />
+                    </span>
+                  ) : (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={preview.src} alt="" draggable={false} />
+                  )}
                   <span className="mono">{preview.page}</span>
                 </button>
               ))}
             </nav>
           ) : null}
+          {activeDeck ? (
+            <div className="slide-controls" role="group" aria-label="Slides">
+              {role === "tutor" || studentViewMode === "free" ? (
+                <button type="button" aria-label="Previous slide or animation" title="Back (←)" onClick={() => stepSlides(-1)}>
+                  <Icon name="chevron-left" />
+                </button>
+              ) : null}
+              <span className="mono">
+                {pageNumber} / {pageCount}
+                {(() => {
+                  const clicks = slideClicks(activeDeck.slides[pageNumber - 1] ?? activeDeck.slides[0]);
+                  return clicks > 0 && Number.isFinite(shownSlideStep)
+                    ? ` · ${Math.min(shownSlideStep, clicks)}/${clicks}`
+                    : "";
+                })()}
+              </span>
+              {role === "tutor" || studentViewMode === "free" ? (
+                <button type="button" aria-label="Next animation or slide" title="Next (→ or Space)" onClick={() => stepSlides(1)}>
+                  <Icon name="chevron-right" />
+                </button>
+              ) : null}
+            </div>
+          ) : null}
           <div
-            className={`canvas-stage ${role === "student" && studentViewMode === "follow" ? "canvas-stage--follow" : ""}`}
+            className={`canvas-stage ${isFollowing ? "canvas-stage--follow" : ""} ${activeDeck ? "canvas-stage--slides" : ""}`}
             ref={stageRef}
             onScroll={handleStageScroll}
             onWheel={handleStageWheel}
@@ -5901,11 +6159,14 @@ export default function TutoringBoard() {
             {role === "student" && (awaitingPdf || incomingProgress !== null) ? (
               <div className="pdf-incoming" role="status">
                 <strong>
-                  {incomingProgress !== null
-                    ? `Receiving your tutor's PDF… ${Math.round(incomingProgress * 100)}%`
-                    : pdfLoading
-                      ? "Opening your tutor's PDF…"
-                      : "Waiting for your tutor's PDF…"}
+                  {(() => {
+                    const what = incomingIsSlides ? "slides" : "PDF";
+                    return incomingProgress !== null
+                      ? `Receiving your tutor's ${what}… ${Math.round(incomingProgress * 100)}%`
+                      : pdfLoading
+                        ? `Opening your tutor's ${what}…`
+                        : `Waiting for your tutor's ${what}…`;
+                  })()}
                 </strong>
                 <span>Large files can take a minute on a slow connection.</span>
                 {incomingProgress !== null ? (
@@ -5922,7 +6183,7 @@ export default function TutoringBoard() {
               </button>
             ) : null}
             <div
-              className={`paper-stack ${isFollowing ? "paper-stack--follow" : ""}`}
+              className={`paper-stack ${isFollowing ? "paper-stack--follow" : ""} ${activeDeck ? "paper-stack--slides" : ""}`}
               style={
                 isFollowing
                   ? { transform: paperStackTransform }
@@ -5953,7 +6214,7 @@ export default function TutoringBoard() {
                 return (
                   <article
                     key={`${activeDocumentId}-${page.page}`}
-                    className={`paper-page ${page.page === pageNumber ? "paper-page--active" : ""} ${isFollowing && page.page !== followPage?.page ? "paper-page--hidden" : ""}`}
+                    className={`paper-page ${page.page === pageNumber ? "paper-page--active" : ""} ${(isFollowing && page.page !== followPage?.page) || (activeDeck && page.page !== pageNumber) ? "paper-page--hidden" : ""}`}
                     data-page={page.page}
                     ref={(element) => {
                       if (element) pageElementsRef.current.set(page.page, element);
@@ -5963,6 +6224,9 @@ export default function TutoringBoard() {
                     onPointerMove={(event) => handlePagePointerMove(event, page.page)}
                     onPointerLeave={() => sendPresence({ visible: false }, true)}
                   >
+                    {activeDeck && page.page === pageNumber && activeDeck.slides[page.page - 1] ? (
+                      <SlideView deck={activeDeck} slide={activeDeck.slides[page.page - 1]} step={shownSlideStep} />
+                    ) : null}
                     {documentKind === "pdf" && page.src ? (
                       // eslint-disable-next-line @next/next/no-img-element
                       <img className="pdf-page-image" src={page.src} alt={`PDF page ${page.page}`} draggable={false} />

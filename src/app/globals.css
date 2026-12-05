@@ -4027,3 +4027,178 @@ label:focus-within {
 .board-bar .toolbar-context {
   gap: 8px;
 }
+
+/* ---------------------------------------------------------------------
+   PowerPoint slides (SlideView). Sizes are in cqw of the slide's width.
+   --------------------------------------------------------------------- */
+.slide-view {
+  color: #000;
+  container-type: inline-size;
+  font-family: Calibri, Carlito, "Helvetica Neue", Arial, sans-serif;
+  overflow: hidden;
+  pointer-events: none;
+  position: relative;
+  user-select: none;
+  -webkit-user-select: none;
+  width: 100%;
+}
+
+.slide-view__element {
+  position: absolute;
+}
+
+.slide-view__shape {
+  overflow: visible;
+  position: absolute;
+}
+
+.slide-view__text {
+  display: flex;
+  flex-direction: column;
+  inset: 0;
+  overflow: visible;
+  overflow-wrap: break-word;
+  position: absolute;
+}
+
+.slide-view__text--flow {
+  position: static;
+}
+
+.slide-view__paragraph {
+  margin: 0;
+}
+
+.slide-view__bullet {
+  display: inline-block;
+  text-indent: 0;
+}
+
+.slide-view__table {
+  border-collapse: collapse;
+  height: 100%;
+  table-layout: fixed;
+  width: 100%;
+}
+
+.slide-view__table td {
+  overflow: hidden;
+  padding: 0;
+  position: relative;
+}
+
+.slide-view__chart {
+  align-items: center;
+  background: repeating-linear-gradient(45deg, #f2f2f2 0 8px, #e8e8e8 8px 16px);
+  border: 1px dashed #bbb;
+  color: #888;
+  display: flex;
+  font-size: 1.4cqw;
+  height: 100%;
+  justify-content: center;
+}
+
+@keyframes sv-fade-in { from { opacity: 0; } }
+@keyframes sv-fade-out { to { opacity: 0; } }
+@keyframes sv-fly-in { from { transform: translate(var(--sv-dx, 0), var(--sv-dy, 0)); } }
+@keyframes sv-fly-out { to { transform: translate(var(--sv-dx, 0), var(--sv-dy, 0)); opacity: 0; } }
+@keyframes sv-wipe-in { from { clip-path: inset(var(--sv-clip)); } to { clip-path: inset(0 0 0 0); } }
+@keyframes sv-wipe-out { from { clip-path: inset(0 0 0 0); } to { clip-path: inset(var(--sv-clip)); } }
+@keyframes sv-zoom-in { from { opacity: 0; transform: scale(0.3); } }
+@keyframes sv-zoom-out { to { opacity: 0; transform: scale(0.3); } }
+@keyframes sv-float-in { from { opacity: 0; transform: translateY(var(--sv-dy, 6cqw)); } }
+@keyframes sv-bounce-in {
+  0% { opacity: 0; transform: translateY(-20cqw); }
+  55% { opacity: 1; transform: translateY(0); }
+  72% { transform: translateY(-3cqw); }
+  86% { transform: translateY(0); }
+  94% { transform: translateY(-0.8cqw); }
+}
+@keyframes sv-pulse { 50% { transform: scale(1.08); } }
+
+/* Slides on the board: one slide at a time, centred in the stage. */
+.stage-row {
+  position: relative;
+}
+
+.paper-stack--slides {
+  gap: 0;
+  justify-content: center;
+  padding: 0;
+}
+
+.canvas-stage--slides {
+  padding: 12px 14px;
+}
+
+.paper-stack--slides .paper-page {
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.45);
+}
+
+.paper-stack--slides .paper-page--active {
+  outline: none;
+}
+
+.page-rail__slide {
+  border: 2px solid transparent;
+  border-radius: 3px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+  display: block;
+  overflow: hidden;
+  width: 100%;
+}
+
+.page-rail__item--active .page-rail__slide {
+  border-color: var(--accent);
+}
+
+.page-rail__item:hover:not(:disabled) .page-rail__slide {
+  border-color: var(--line-strong);
+}
+
+.slide-controls {
+  align-items: center;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  bottom: 16px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  color: var(--muted);
+  display: flex;
+  font-size: 0.66rem;
+  gap: 4px;
+  left: 50%;
+  padding: 4px;
+  position: absolute;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  z-index: 15;
+}
+
+.slide-controls span {
+  padding: 0 8px;
+}
+
+.slide-controls button {
+  align-items: center;
+  background: transparent;
+  border: 0;
+  border-radius: 999px;
+  color: var(--foreground);
+  cursor: pointer;
+  display: flex;
+  height: 34px;
+  justify-content: center;
+  width: 40px;
+}
+
+.slide-controls button:hover {
+  background: var(--surface-raised);
+}
+
+.slide-controls svg {
+  height: 18px;
+  width: 18px;
+}

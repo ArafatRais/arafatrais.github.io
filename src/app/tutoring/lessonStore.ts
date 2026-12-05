@@ -11,7 +11,7 @@
 
 export type StoredDocument = {
   id: string;
-  kind: "sample" | "blank" | "pdf";
+  kind: "sample" | "blank" | "pdf" | "slides";
   name: string;
   fileKey?: string;
 };
