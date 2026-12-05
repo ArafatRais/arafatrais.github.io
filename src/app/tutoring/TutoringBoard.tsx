@@ -717,6 +717,16 @@ function inkStrokeWidth(width: number, aspect: number) {
   return width * INK_SCALE * Math.sqrt(aspect);
 }
 
+type SharedTab = { id: string; kind: DocumentKind; name: string };
+
+function readSharedTabs(value: unknown): SharedTab[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(
+    (tab): tab is SharedTab =>
+      Boolean(tab && typeof tab.id === "string" && typeof tab.name === "string" && typeof tab.kind === "string"),
+  );
+}
+
 /** How long laser trails stay after the pen lifts, then how long they fade. */
 const LASER_HOLD_MS = 1100;
 const LASER_FADE_MS = 450;
@@ -1246,6 +1256,18 @@ export default function TutoringBoard() {
   >({});
   const [presenceClock, setPresenceClock] = useState(0);
   const [inviteOpen, setInviteOpen] = useState(false);
+  const [inviteTarget, setInviteTarget] = useState<"student" | "device">("student");
+  /** Opened from the "another tutor device" link: joins the room's board instead of restoring one. */
+  const [secondDevice, setSecondDevice] = useState(false);
+  const secondDeviceRef = useRef(false);
+  /** Identifies this browser among the tutor's devices, to know which one leads the student's view. */
+  const deviceIdRef = useRef("");
+  /** Tabs this device closed, so the other tutor device's list does not bring them back. */
+  const closedDocumentIdsRef = useRef(new Set<string>());
+  /** The tab ids in the shared list when last read; null until it has been read once. */
+  const remoteTabIdsRef = useRef<Set<string> | null>(null);
+  const claimStudentViewRef = useRef<() => void>(() => undefined);
+  const activateDocumentRef = useRef<((documentId: string, quiet?: boolean, fromRemote?: boolean) => void) | null>(null);
   const [penDetected, setPenDetected] = useState(false);
   const [thumbnailsVisible, setThumbnailsVisible] = useState(true);
   const [scribbleEraseEnabled, setScribbleEraseEnabled] = useState(true);
@@ -1717,6 +1739,7 @@ export default function TutoringBoard() {
         setNotice(`${file.name} is ready on this board.`);
 
         if (shareWithPeer) {
+          claimStudentViewRef.current();
           const context = syncContextRef.current;
           if (context) {
             context.session.set("documentId", documentId);
@@ -1806,6 +1829,7 @@ export default function TutoringBoard() {
         setNotice(`${file.name} is ready on this board.`);
 
         if (shareWithPeer) {
+          claimStudentViewRef.current();
           const context = syncContextRef.current;
           context?.doc.transact(() => {
             context.session.set("documentId", documentId);
@@ -1887,6 +1911,7 @@ export default function TutoringBoard() {
     pendingPdfRef.current = null;
     pendingPdfIdRef.current = null;
     pendingBlankDocumentRef.current = blankDocument.id;
+    claimStudentViewRef.current();
     const context = syncContextRef.current;
     if (context) {
       context.doc.transact(() => {
@@ -1900,12 +1925,24 @@ export default function TutoringBoard() {
     setNotice("Blank notes page ready.");
   };
 
-  const activateDocument = (documentId: string, quiet = false) => {
+  /**
+   * Show an open document. `fromRemote` is the other tutor device switching:
+   * follow it without writing anything back.
+   */
+  const activateDocument = (documentId: string, quiet = false, fromRemote = false) => {
     if (role !== "tutor") return;
     const document = openDocumentsRef.current.find((item) => item.id === documentId);
     if (!document) return;
+    if (!fromRemote) claimStudentViewRef.current();
+    const session = syncContextRef.current?.session;
+    const sharedPage = Number(session?.get("page"));
+    const sharedStep = Number(session?.get("slideStep"));
     // Come back to where this document was left, not to its first page.
-    const place = documentPlacesRef.current.get(document.id) ?? { page: 1, offset: 0 };
+    const place =
+      fromRemote && document.kind === "slides" && Number.isInteger(sharedPage)
+        ? { page: sharedPage, offset: 0 }
+        : documentPlacesRef.current.get(document.id) ?? { page: 1, offset: 0 };
+    const context = fromRemote ? null : syncContextRef.current;
     pendingPlaceRef.current = { documentId: document.id, place };
     const cachedPages = pagePreviewCacheRef.current.get(document.id);
     if (document.kind === "pdf" && document.file && document.document && cachedPages) {
@@ -1925,26 +1962,24 @@ export default function TutoringBoard() {
       setSelectedIds([]);
       setHistory([]);
       setFuture([]);
-      const context = syncContextRef.current;
       context?.doc.transact(() => {
         context.session.set("documentId", document.id);
         context.session.set("documentKind", "pdf");
         context.session.set("page", startPage);
       });
-      void publishPdf(document.file, document.id);
+      if (!fromRemote) void publishPdf(document.file, document.id);
       return;
     }
     if (document.kind === "slides" && document.deck && document.file) {
       const startPage = Math.min(document.pageCount, Math.max(1, place.page));
-      showSlidesDocument(document, startPage, 0);
-      const context = syncContextRef.current;
+      showSlidesDocument(document, startPage, fromRemote && Number.isFinite(sharedStep) ? sharedStep : 0);
       context?.doc.transact(() => {
         context.session.set("documentId", document.id);
         context.session.set("documentKind", "slides");
         context.session.set("page", startPage);
         context.session.set("slideStep", 0);
       });
-      void publishPdf(document.file, document.id);
+      if (!fromRemote) void publishPdf(document.file, document.id);
       return;
     }
     if (document.kind === "sample" || document.kind === "blank") {
@@ -1963,7 +1998,6 @@ export default function TutoringBoard() {
       setSelectedIds([]);
       setHistory([]);
       setFuture([]);
-      const context = syncContextRef.current;
       context?.doc.transact(() => {
         context.session.set("documentId", document.id);
         context.session.set("documentKind", document.kind);
@@ -1976,7 +2010,7 @@ export default function TutoringBoard() {
     }
     if (document.file) {
       pendingBlankDocumentRef.current = null;
-      void loadDocumentFile(document.file, true, document.id);
+      void loadDocumentFile(document.file, !fromRemote, document.id);
     }
   };
 
@@ -2155,6 +2189,7 @@ export default function TutoringBoard() {
 
   useEffect(() => {
     applyWorkspaceRef.current = applyWorkspace;
+    activateDocumentRef.current = activateDocument;
   });
 
   useEffect(() => {
@@ -2171,6 +2206,11 @@ export default function TutoringBoard() {
     if (role !== "tutor" || sessionCode === "------") return;
     let cancelled = false;
     const timer = window.setTimeout(async () => {
+      if (secondDeviceRef.current) {
+        // The main device's board is the record; this one mirrors the room.
+        setBoardHydrated(true);
+        return;
+      }
       setBoardHydrated(false);
       hydratedSignatureRef.current = null;
       const pendingLesson =
@@ -2191,7 +2231,7 @@ export default function TutoringBoard() {
 
   // Save the board a moment after each change.
   useEffect(() => {
-    if (!boardHydrated || role !== "tutor" || sessionCode === "------") return;
+    if (!boardHydrated || role !== "tutor" || sessionCode === "------" || secondDeviceRef.current) return;
     const timer = window.setTimeout(() => {
       const signature = workspaceSignature();
       if (hydratedSignatureRef.current === null) hydratedSignatureRef.current = signature;
@@ -2303,6 +2343,10 @@ export default function TutoringBoard() {
     if (!boardHydrated || role !== "tutor" || !context || sharedSeededRef.current) {
       return;
     }
+    if (secondDeviceRef.current) {
+      sharedSeededRef.current = true;
+      return;
+    }
     const sharedIsEmpty =
       context.annotations.size === 0 &&
       context.images.size === 0 &&
@@ -2332,11 +2376,27 @@ export default function TutoringBoard() {
 
   // Share which tabs the tutor has open, so closing one closes it for the
   // student too.
+  // With two tutor devices, each keeps the other's tabs: ones it has not
+  // received yet stay in the list, and only tabs closed here are dropped.
   useEffect(() => {
     if (role !== "tutor") return;
     const context = syncContextRef.current;
     if (!context) return;
-    const list = openDocuments.map(({ id, kind, name }) => ({ id, kind, name }));
+    // A second device waits to learn the room's tabs before writing any.
+    if (secondDeviceRef.current && remoteTabIdsRef.current === null) return;
+    const local = openDocuments.map(({ id, kind, name }) => ({ id, kind, name }));
+    local.forEach((tab) => closedDocumentIdsRef.current.delete(tab.id));
+    const shared = readSharedTabs(context.session.get("documents"));
+    const list: typeof local = [];
+    for (const tab of shared) {
+      if (closedDocumentIdsRef.current.has(tab.id)) continue;
+      const mine = local.find((item) => item.id === tab.id);
+      if (mine) list.push(mine);
+      else if (tab.kind === "pdf" || tab.kind === "slides") list.push(tab); // Its file is still on the way here.
+    }
+    local.forEach((tab) => {
+      if (!list.some((item) => item.id === tab.id)) list.push(tab);
+    });
     if (JSON.stringify(context.session.get("documents")) !== JSON.stringify(list)) {
       context.session.set("documents", list);
     }
@@ -2380,6 +2440,12 @@ export default function TutoringBoard() {
     };
   }, []);
 
+  /** Whether this tutor device is the one the student's view follows. */
+  const leadsStudentView = useCallback(() => {
+    const leader = syncContextRef.current?.session.get("leader");
+    return !leader || leader === deviceIdRef.current;
+  }, []);
+
   const syncTutorViewport = useCallback(() => {
     const context = syncContextRef.current;
     if (roleRef.current !== "tutor" || !context) return;
@@ -2399,6 +2465,8 @@ export default function TutoringBoard() {
         documentPlacesRef.current.set(view.documentId, { page: view.page, offset });
       }
     }
+    // With two tutor devices, only the one used last moves the student.
+    if (!leadsStudentView()) return;
     context.doc.transact(() => {
       context.session.set("documentId", activeDocumentIdRef.current);
       context.session.set("documentKind", activeDocument?.kind ?? "sample");
@@ -2416,7 +2484,7 @@ export default function TutoringBoard() {
         if (context.session.get("page") !== view.page) context.session.set("page", view.page);
       }
     });
-  }, [measureTutorView]);
+  }, [leadsStudentView, measureTutorView]);
 
   const scheduleTutorViewportSync = useCallback(() => {
     if (roleRef.current !== "tutor" || viewportSyncFrameRef.current !== null) {
@@ -2432,6 +2500,19 @@ export default function TutoringBoard() {
     if (role !== "tutor") return;
     scheduleTutorViewportSync();
   }, [role, scheduleTutorViewportSync, zoom, pdfPagePreviews.length, activeDocumentId]);
+
+  /** The device being used takes over the student's view (two tutor devices). */
+  const claimStudentView = useCallback(() => {
+    const context = syncContextRef.current;
+    if (roleRef.current !== "tutor" || !context) return;
+    if (context.session.get("leader") === deviceIdRef.current) return;
+    context.session.set("leader", deviceIdRef.current);
+    scheduleTutorViewportSync();
+  }, [scheduleTutorViewportSync]);
+
+  useEffect(() => {
+    claimStudentViewRef.current = claimStudentView;
+  }, [claimStudentView]);
 
   // Track the stage size: the tutor resends their view when it changes, and
   // the student refits the tutor's view to it.
@@ -2533,6 +2614,7 @@ export default function TutoringBoard() {
       void renderPdfPage(pdfDocumentRef.current, boundedPage);
     }
     if (source === "local" && roleRef.current === "tutor") {
+      claimStudentView();
       const activeDocument = openDocumentsRef.current.find(
         (document) => document.id === activeDocumentIdRef.current,
       );
@@ -2604,7 +2686,10 @@ export default function TutoringBoard() {
     const setStep = (next: number) => {
       slideStepRef.current = next;
       setSlideStep(next);
-      if (roleRef.current === "tutor") syncContextRef.current?.session.set("slideStep", next);
+      if (roleRef.current === "tutor") {
+        claimStudentView();
+        syncContextRef.current?.session.set("slideStep", next);
+      }
     };
     if (direction > 0) {
       if (step < clicks) setStep(step + 1);
@@ -2654,6 +2739,7 @@ export default function TutoringBoard() {
     const current = zoomRef.current;
     const next = Math.min(BOARD_MAX_ZOOM, Math.max(BOARD_MIN_ZOOM, Number(nextZoom(current).toFixed(3))));
     if (!stage || Math.abs(next - current) < 0.001) return;
+    claimStudentView();
     const stageRect = stage.getBoundingClientRect();
     const ax = anchor?.x ?? stageRect.left + stageRect.width / 2;
     const ay = anchor?.y ?? stageRect.top + stageRect.height / 2;
@@ -2894,9 +2980,14 @@ export default function TutoringBoard() {
       (invitedRole === "student"
         ? "------"
         : storedCode || createSessionCode());
+    deviceIdRef.current = `device-${Math.random().toString(36).slice(2, 10)}`;
+    const joinsAsSecondDevice =
+      invitedRole === "tutor" && Boolean(invitedRoom) && searchParams.get("device") === "second";
+    secondDeviceRef.current = joinsAsSecondDevice;
     const timer = window.setTimeout(() => {
       setSessionCode(nextCode);
       if (invitedRole === "student") setRole("student");
+      if (joinsAsSecondDevice) setSecondDevice(true);
     }, 0);
 
     if (!invitedRoom && invitedRole !== "student" && !storedCode) {
@@ -3100,6 +3191,36 @@ export default function TutoringBoard() {
           setPaperMeta(next);
         };
 
+        /** Merge the shared tab list into this tutor device's tabs. */
+        const adoptTutorTabs = (value: unknown) => {
+          if (!Array.isArray(value)) return;
+          const tabs = readSharedTabs(value);
+          const remoteIds = new Set(tabs.map((tab) => tab.id));
+          const previousRemote = remoteTabIdsRef.current;
+          remoteTabIdsRef.current = remoteIds;
+          const current = openDocumentsRef.current;
+          const next: OpenDocument[] = [];
+          for (const tab of tabs) {
+            if (closedDocumentIdsRef.current.has(tab.id)) continue;
+            const known = current.find((document) => document.id === tab.id);
+            if (known) next.push(known.name === tab.name ? known : { ...known, name: tab.name });
+            else if (tab.kind === "blank" || tab.kind === "sample") {
+              next.push({ id: tab.id, kind: tab.kind, name: tab.name, pageCount: 1 });
+            }
+          }
+          for (const document of current) {
+            if (remoteIds.has(document.id)) continue;
+            // Closed on the other device, or (joining as a second device) this one's placeholder.
+            const removedElsewhere = previousRemote ? previousRemote.has(document.id) : secondDeviceRef.current;
+            if (!removedElsewhere) next.push(document);
+          }
+          const unchanged =
+            next.length === current.length && next.every((document, index) => document === current[index]);
+          if (unchanged || next.length === 0) return;
+          openDocumentsRef.current = next;
+          setOpenDocuments(next);
+        };
+
         const readSession = (event?: Y.YMapEvent<unknown>) => {
           // Tutor viewport writes are already reflected locally. Re-reading one
           // here also runs the page restoration path, snapping scroll to page start.
@@ -3112,6 +3233,37 @@ export default function TutoringBoard() {
           studentCanEditRef.current = sharedCanEdit;
           setStudentViewMode(sharedViewMode);
           setStudentCanEdit(sharedCanEdit);
+
+          // Another tutor device changed something (or this one just joined
+          // as a second device): take its tabs, document and slide.
+          if (roleRef.current === "tutor" && (event || secondDeviceRef.current)) {
+            const keys = event?.keysChanged ?? new Set(["documents", "documentId", "page", "slideStep"]);
+            if (keys.has("documents")) adoptTutorTabs(syncContext.session.get("documents"));
+            const sharedId = String(syncContext.session.get("documentId") ?? "");
+            if (keys.has("documentId") && sharedId && sharedId !== activeDocumentIdRef.current) {
+              const known = openDocumentsRef.current.find((document) => document.id === sharedId);
+              // A file still on its way opens when it arrives (readPdf).
+              if (known && (known.kind === "blank" || known.kind === "sample" || known.file)) {
+                activateDocumentRef.current?.(sharedId, true, true);
+              }
+              return;
+            }
+            if (
+              syncContext.session.get("documentKind") === "slides" &&
+              sharedId === activeDocumentIdRef.current &&
+              (keys.has("page") || keys.has("slideStep"))
+            ) {
+              const sharedPage = Number(syncContext.session.get("page"));
+              const sharedStep = Number(syncContext.session.get("slideStep"));
+              if (Number.isInteger(sharedPage) && sharedPage >= 1 && sharedPage <= pageCountRef.current) {
+                setPageNumber(sharedPage);
+              }
+              const step = Number.isFinite(sharedStep) ? sharedStep : 0;
+              slideStepRef.current = step;
+              setSlideStep(step);
+            }
+            return;
+          }
 
           if (roleRef.current === "student") {
             const sharedView = readFollowView(syncContext.session.get("view"));
@@ -3308,8 +3460,12 @@ export default function TutoringBoard() {
         };
 
         const readPdf = () => {
-          if (roleRef.current !== "student") return;
           const documentId = syncContext.pdfMeta.get("documentId");
+          // A tutor device fetches files its other device opened, like the student does.
+          if (roleRef.current === "tutor" && typeof documentId === "string") {
+            if (closedDocumentIdsRef.current.has(documentId)) return;
+            if (openDocumentsRef.current.some((document) => document.id === documentId && document.file)) return;
+          }
           const name = String(syncContext.pdfMeta.get("name") ?? "shared.pdf");
           const size = Number(syncContext.pdfMeta.get("size"));
           if (typeof documentId !== "string" || !Number.isFinite(size)) return;
@@ -3371,7 +3527,9 @@ export default function TutoringBoard() {
           previousPeerCount = totalPeers;
         }
 
-        if (roleRef.current === "tutor") {
+        if (roleRef.current === "tutor" && !secondDeviceRef.current) {
+          // The device opened first leads the student's view until the other is used.
+          syncContext.session.set("leader", deviceIdRef.current);
           if (!syncContext.session.has("viewMode")) {
             syncContext.session.set("viewMode", "follow");
           }
@@ -3394,7 +3552,7 @@ export default function TutoringBoard() {
         readPaper();
         readSession();
         readPdf();
-        if (roleRef.current === "tutor") {
+        if (roleRef.current === "tutor" && !secondDeviceRef.current) {
           const initialDocument = openDocumentsRef.current.find(
             (document) => document.id === activeDocumentIdRef.current,
           ) ?? openDocumentsRef.current[0];
@@ -3407,7 +3565,7 @@ export default function TutoringBoard() {
         }
         if (pendingPdfRef.current && pendingPdfIdRef.current) {
           void publishPdf(pendingPdfRef.current, pendingPdfIdRef.current);
-        } else if (pendingBlankDocumentRef.current && roleRef.current === "tutor") {
+        } else if (pendingBlankDocumentRef.current && roleRef.current === "tutor" && !secondDeviceRef.current) {
           syncContext.session.set("documentId", pendingBlankDocumentRef.current);
           syncContext.session.set("documentKind", "blank");
         }
@@ -3446,7 +3604,7 @@ export default function TutoringBoard() {
         setPageNumber(nextPage);
         activePointerPageRef.current = nextPage;
         setSelectedIds([]);
-        if (roleRef.current === "tutor") {
+        if (roleRef.current === "tutor" && leadsStudentView()) {
           syncContextRef.current?.session.set("page", nextPage);
         }
       },
@@ -3454,7 +3612,7 @@ export default function TutoringBoard() {
     );
     pageElementsRef.current.forEach((element) => observer.observe(element));
     return () => observer.disconnect();
-  }, [activeDocumentId, documentKind, pageNumber, pdfPagePreviews.length]);
+  }, [activeDocumentId, documentKind, leadsStudentView, pageNumber, pdfPagePreviews.length]);
 
   const sendPresence = (update: Partial<Presence>, immediate = false) => {
     const previous = lastPresenceRef.current;
@@ -4978,19 +5136,28 @@ export default function TutoringBoard() {
     setNotice(`Brought the student to page ${pageNumber}.`);
   };
 
-  const inviteUrl =
+  const inviteLinkFor = (target: "student" | "device") =>
     typeof window === "undefined"
       ? ""
-      : `${window.location.origin}/tutoring?room=${sessionCode}&role=student${debugEnabled ? "&debug=1" : ""}`;
+      : `${window.location.origin}/tutoring?room=${sessionCode}&role=${target === "device" ? "tutor&device=second" : "student"}${debugEnabled ? "&debug=1" : ""}`;
+  const inviteUrl = inviteLinkFor(inviteTarget);
 
-  const copyInvite = async () => {
-    const invite = `${window.location.origin}/tutoring?room=${sessionCode}&role=student${debugEnabled ? "&debug=1" : ""}`;
+  const copyInvite = async (target: "student" | "device" = "student") => {
     try {
-      await navigator.clipboard.writeText(invite);
-      setNotice("Invite link copied to clipboard.");
+      await navigator.clipboard.writeText(inviteLinkFor(target));
+      setNotice(target === "device" ? "Link for your other device copied." : "Invite link copied to clipboard.");
     } catch {
-      setNotice(`Share code ${sessionCode} with your student.`);
+      setNotice(
+        target === "device"
+          ? "Open the link shown on your other device."
+          : `Share code ${sessionCode} with your student.`,
+      );
     }
+  };
+
+  const openInvite = (target: "student" | "device") => {
+    setInviteTarget(target);
+    setInviteOpen(true);
   };
 
   const regenerateSessionCode = () => {
@@ -5310,6 +5477,7 @@ export default function TutoringBoard() {
       (document) => document.id === documentId,
     );
     if (!closingDocument) return;
+    closedDocumentIdsRef.current.add(documentId);
 
     const nextDocuments = openDocumentsRef.current.filter(
       (document) => document.id !== documentId,
@@ -5641,14 +5809,22 @@ export default function TutoringBoard() {
               </button>
             </form>
             <p className="session-helper">
-              {currentStudent
+              {secondDevice
+                ? "This is your second tutor device. It shares the board with your other device; your saved lesson lives there."
+                : currentStudent
                 ? `${currentStudent.name}'s link never changes and always reopens their board.`
                 : "Share this code with your student. Save a student to give them a permanent link."}
             </p>
-            <button className="outline-button" type="button" onClick={copyInvite}>
+            <button className="outline-button" type="button" onClick={() => void copyInvite()}>
               <Icon name="share" />
               Copy invite link
             </button>
+            {secondDevice ? null : (
+              <button className="outline-button" type="button" onClick={() => openInvite("device")}>
+                <Icon name="plus" />
+                Add another tutor device
+              </button>
+            )}
             <button className="outline-button" type="button" onClick={regenerateSessionCode}>
               <Icon name="refresh" />
               Regenerate code
@@ -5915,7 +6091,7 @@ export default function TutoringBoard() {
                   <Icon name="bookmark" />
                   <span>Lessons</span>
                 </button>
-                <button className="bar-button" type="button" onClick={() => setInviteOpen(true)} title="Show the invite link and QR code">
+                <button className="bar-button" type="button" onClick={() => openInvite("student")} title="Show the invite link and QR code">
                   <Icon name="share" />
                   <span>Invite</span>
                 </button>
@@ -6260,6 +6436,8 @@ export default function TutoringBoard() {
           <div
             className={`canvas-stage ${isFollowing ? "canvas-stage--follow" : ""} ${activeDeck ? "canvas-stage--slides" : ""}`}
             ref={stageRef}
+            onPointerDownCapture={role === "tutor" ? claimStudentView : undefined}
+            onWheelCapture={role === "tutor" ? claimStudentView : undefined}
             onScroll={handleStageScroll}
             onWheel={handleStageWheel}
             onKeyDown={handleStageKeyDown}
@@ -6900,9 +7078,30 @@ export default function TutoringBoard() {
                 aria-modal="true"
                 aria-labelledby="invite-title"
               >
-                <span className="eyebrow">INVITE YOUR STUDENT</span>
+                <div className="invite-dialog__targets" role="group" aria-label="Who is joining">
+                  <button
+                    type="button"
+                    className={inviteTarget === "student" ? "invite-dialog__target--active" : ""}
+                    aria-pressed={inviteTarget === "student"}
+                    onClick={() => setInviteTarget("student")}
+                  >
+                    Student
+                  </button>
+                  <button
+                    type="button"
+                    className={inviteTarget === "device" ? "invite-dialog__target--active" : ""}
+                    aria-pressed={inviteTarget === "device"}
+                    onClick={() => setInviteTarget("device")}
+                  >
+                    Your other device
+                  </button>
+                </div>
                 <h2 id="invite-title">Scan to join</h2>
-                <p>Point a phone or iPad camera at the code, or send the link.</p>
+                <p>
+                  {inviteTarget === "device"
+                    ? "Open this on your iPad or laptop to use both as the tutor. Both control the board; the student follows whichever you used last."
+                    : "Point a phone or iPad camera at the code, or send the link."}
+                </p>
                 <div className="invite-dialog__qr">
                   <QrCode value={inviteUrl} size={208} />
                 </div>
@@ -6920,7 +7119,7 @@ export default function TutoringBoard() {
                   <button className="toolbar-button" type="button" onClick={() => setInviteOpen(false)}>
                     Close
                   </button>
-                  <button className="toolbar-button toolbar-button--join" type="button" onClick={() => void copyInvite()}>
+                  <button className="toolbar-button toolbar-button--join" type="button" onClick={() => void copyInvite(inviteTarget)}>
                     <Icon name="share" />
                     Copy link
                   </button>
