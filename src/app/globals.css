@@ -2106,39 +2106,30 @@ label:focus-within {
   stroke-width: 0.003;
 }
 
-.laser-line {
+.laser-layer {
+  z-index: 3;
+}
+
+.laser-mark path {
   fill: none;
-  filter: drop-shadow(0 0 3px rgba(255, 63, 84, 0.95)) drop-shadow(0 0 8px rgba(255, 63, 84, 0.52));
-  pointer-events: none;
-  stroke: #ff3f54;
   stroke-linecap: round;
   stroke-linejoin: round;
-  stroke-width: 0.008;
 }
 
-.laser-dot {
-  fill: #ff3f54;
-  filter: drop-shadow(0 0 3px rgba(255, 63, 84, 0.95)) drop-shadow(0 0 8px rgba(255, 63, 84, 0.52));
-  pointer-events: none;
-  stroke: #fff2f3;
-  stroke-width: 0.003;
+.laser-mark circle {
+  stroke: none;
 }
 
-.laser-line--active,
-.laser-dot--active {
-  animation: none;
-}
+.laser-mark__glow { stroke: #ff3b4f; fill: #ff3b4f; opacity: 0.16; }
+.laser-mark__halo { stroke: #ff3b4f; fill: #ff3b4f; opacity: 0.38; }
+.laser-mark__core { stroke: #ff2d45; fill: #ff2d45; }
+.laser-mark__centre { stroke: #ffe4e7; fill: #ffe4e7; }
 
-.laser-line--fading,
-.laser-dot--fading {
-  animation: laser-fade 900ms ease-out forwards;
+.laser-mark--fading {
+  animation: laser-fade 450ms ease-in forwards;
 }
 
 @keyframes laser-fade {
-  from {
-    opacity: 0.96;
-  }
-
   to {
     opacity: 0;
   }

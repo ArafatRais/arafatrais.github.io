@@ -717,6 +717,43 @@ function inkStrokeWidth(width: number, aspect: number) {
   return width * INK_SCALE * Math.sqrt(aspect);
 }
 
+/** How long laser trails stay after the pen lifts, then how long they fade. */
+const LASER_HOLD_MS = 1100;
+const LASER_FADE_MS = 450;
+
+/**
+ * A laser trail drawn like GoodNotes': a soft red glow around a bright core
+ * with a white-hot centre. Stacked strokes instead of a blur filter keep it
+ * cheap to repaint on every pen sample. Sizes are in ink-layer units, where
+ * the page is INK_SCALE wide.
+ */
+function LaserMark({ points, aspect, mode, fading }: { points: Point[]; aspect: number; mode: LaserMode; fading: boolean }) {
+  const className = `laser-mark ${fading ? "laser-mark--fading" : ""}`;
+  if (mode === "dot") {
+    const last = points.at(-1);
+    if (!last) return null;
+    const cx = last.x * INK_SCALE;
+    const cy = last.y * INK_SCALE * aspect;
+    return (
+      <g className={className}>
+        <circle cx={cx} cy={cy} r={17} className="laser-mark__glow" />
+        <circle cx={cx} cy={cy} r={10} className="laser-mark__halo" />
+        <circle cx={cx} cy={cy} r={6} className="laser-mark__core" />
+        <circle cx={cx} cy={cy} r={2.6} className="laser-mark__centre" />
+      </g>
+    );
+  }
+  const d = inkPath(points, aspect);
+  return (
+    <g className={className}>
+      <path d={d} strokeWidth={26} className="laser-mark__glow" />
+      <path d={d} strokeWidth={13} className="laser-mark__halo" />
+      <path d={d} strokeWidth={6.2} className="laser-mark__core" />
+      <path d={d} strokeWidth={2.4} className="laser-mark__centre" />
+    </g>
+  );
+}
+
 /** Set by the deploy workflow; "dev" when running locally. */
 const BUILD_ID = process.env.NEXT_PUBLIC_BUILD_ID ?? "dev";
 
@@ -1238,6 +1275,8 @@ export default function TutoringBoard() {
   const penDownRef = useRef(false);
   const activeLaserRef = useRef<LaserStroke | null>(null);
   const laserTimeoutRef = useRef<number | null>(null);
+  /** Finished laser trails still on screen, waiting to fade together. */
+  const heldLaserRef = useRef<Annotation[]>([]);
   const zoomRef = useRef(1);
   const zoomAnchorRef = useRef<{ page: number; fx: number; fy: number; ax: number; ay: number } | null>(null);
   const viewportSyncFrameRef = useRef<number | null>(null);
@@ -3697,27 +3736,60 @@ export default function TutoringBoard() {
     syncContextRef.current?.liveStrokes.set(liveId, liveStroke);
   };
 
+  const laserAnnotation = (
+    id: string,
+    points: Point[],
+    page: number,
+    mode: LaserMode,
+    documentId = activeDocumentId,
+  ): Annotation => ({
+    id,
+    documentId,
+    page,
+    points,
+    color: "#ff3b4f",
+    width: 0.006,
+    opacity: 1,
+    author: role,
+    kind: "laser",
+    laserMode: mode,
+  });
+
   const updateLiveLaser = (points: Point[], laserPage = activePointerPageRef.current) => {
     const liveId = liveStrokeIdRef.current;
     if (!liveId) return;
-    const laserStroke: Annotation = {
-      id: liveId,
-      documentId: activeDocumentId,
-      page: laserPage,
-      points,
-      color: "#ff3f54",
-      width: 0.014,
-      opacity: 0.96,
-      author: role,
-      kind: "laser",
-      laserMode,
-    };
-    syncContextRef.current?.liveStrokes.set(liveId, laserStroke);
+    syncContextRef.current?.liveStrokes.set(liveId, laserAnnotation(liveId, points, laserPage, laserMode));
+  };
+
+  /** Fades every held laser trail at once, then removes them. */
+  const fadeHeldLasers = () => {
+    const held = heldLaserRef.current;
+    heldLaserRef.current = [];
+    laserTimeoutRef.current = null;
+    if (held.length === 0) return;
+    held.forEach((stroke) =>
+      syncContextRef.current?.liveStrokes.set(stroke.id, { ...stroke, laserFadeUntil: 1 } satisfies Annotation),
+    );
+    window.setTimeout(() => {
+      held.forEach((stroke) => syncContextRef.current?.liveStrokes.delete(stroke.id));
+    }, LASER_FADE_MS);
+  };
+
+  const scheduleLaserFade = (delay: number) => {
+    if (laserTimeoutRef.current !== null) window.clearTimeout(laserTimeoutRef.current);
+    laserTimeoutRef.current = window.setTimeout(fadeHeldLasers, delay);
+  };
+
+  /** A new laser stroke keeps the earlier ones up, as in GoodNotes. */
+  const holdLasers = () => {
+    if (laserTimeoutRef.current === null) return;
+    window.clearTimeout(laserTimeoutRef.current);
+    laserTimeoutRef.current = null;
   };
 
   const finishLaser = () => {
     const liveId = liveStrokeIdRef.current;
-    const points = currentStrokeRef.current;
+    const points = activeLaserRef.current?.points ?? currentStrokeRef.current;
     const laser = activeLaserRef.current;
     currentStrokeRef.current = [];
     liveStrokeIdRef.current = "";
@@ -3725,27 +3797,18 @@ export default function TutoringBoard() {
     setActiveLaser(null);
     setActiveStrokeId("");
     if (!liveId) return;
-    if (points.length < 2) {
-      syncContextRef.current?.liveStrokes.delete(liveId);
-      return;
-    }
-    syncContextRef.current?.liveStrokes.set(liveId, {
-      id: liveId,
-      documentId: laser?.documentId ?? activeDocumentId,
-      page: laser?.page ?? activePointerPageRef.current,
+    const mode = laser?.mode ?? laserMode;
+    const stroke = laserAnnotation(
+      liveId,
       points,
-      color: "#ff3f54",
-      width: 0.008,
-      opacity: 0.96,
-      author: role,
-      kind: "laser",
-      laserMode: laser?.mode ?? laserMode,
-      laserFadeUntil: 1,
-    } satisfies Annotation);
-    laserTimeoutRef.current = window.setTimeout(() => {
-      syncContextRef.current?.liveStrokes.delete(liveId);
-      laserTimeoutRef.current = null;
-    }, 900);
+      laser?.page ?? activePointerPageRef.current,
+      mode,
+      laser?.documentId ?? activeDocumentId,
+    );
+    syncContextRef.current?.liveStrokes.set(liveId, stroke);
+    heldLaserRef.current = [...heldLaserRef.current, stroke];
+    // The dot goes as soon as the pen lifts; drawn trails linger briefly.
+    scheduleLaserFade(mode === "dot" ? 0 : LASER_HOLD_MS);
   };
 
   const eraseAt = (point: Point, erasePage = activePointerPageRef.current) => {
@@ -4145,6 +4208,14 @@ export default function TutoringBoard() {
     }
 
     if (activeTool === "laser") {
+      holdLasers();
+      {
+        const bounds = event.currentTarget.getBoundingClientRect();
+        strokeScaleRef.current = {
+          pixel: bounds.width > 0 ? 1 / bounds.width : 0,
+          aspect: bounds.width > 0 ? bounds.height / bounds.width : 1,
+        };
+      }
       currentStrokeRef.current = [point];
       const laserStroke: LaserStroke = {
         id: createAnnotationId(),
@@ -4292,8 +4363,21 @@ export default function TutoringBoard() {
     }
     if (activeTool === "laser") {
       if (currentStrokeRef.current.length === 0) return;
-      const nextPoints = [...currentStrokeRef.current, point];
-      currentStrokeRef.current = nextPoints;
+      const samples =
+        typeof event.nativeEvent.getCoalescedEvents === "function"
+          ? event.nativeEvent.getCoalescedEvents()
+          : [];
+      const incoming = (samples.length > 0 ? samples : [event]).map((sample) =>
+        pointFromClient(sample, event.currentTarget),
+      );
+      const rawPoints = [...currentStrokeRef.current];
+      incoming.forEach((candidate) => {
+        const previous = rawPoints[rawPoints.length - 1];
+        if (!previous || pointDistance(previous, candidate) > 0.0006) rawPoints.push(candidate);
+      });
+      if (rawPoints.length === currentStrokeRef.current.length) return;
+      currentStrokeRef.current = rawPoints;
+      const nextPoints = smoothStroke(rawPoints, strokeScaleRef.current.pixel, strokeScaleRef.current.aspect, 3.2);
       const nextLaser: LaserStroke = {
         ...(activeLaserRef.current ?? {
           id: liveStrokeIdRef.current,
@@ -6518,44 +6602,6 @@ export default function TutoringBoard() {
                             : null}
                         </g>
                       ))}
-                      {pageLiveStrokes
-                        .filter((stroke) => stroke.id !== activeStrokeId && stroke.kind === "laser")
-                        .map((stroke) => {
-                          const lastPoint = stroke.points.at(-1);
-                          if (!lastPoint) return null;
-                          return stroke.laserMode === "dot" ? (
-                            <ellipse
-                              key={`laser-dot-${stroke.id}`}
-                              className={`laser-dot ${stroke.laserFadeUntil ? "laser-dot--fading" : ""}`}
-                              cx={lastPoint.x}
-                              cy={lastPoint.y}
-                              rx={0.011 * (page.height / page.width)}
-                              ry="0.011"
-                            />
-                          ) : (
-                            <polyline
-                              key={`laser-line-${stroke.id}`}
-                              className={`laser-line ${stroke.laserFadeUntil ? "laser-line--fading" : ""}`}
-                              points={stroke.points.map((point) => `${point.x},${point.y}`).join(" ")}
-                            />
-                          );
-                        })}
-                      {activeLaser && page.page === activeLaser.page ? (
-                        activeLaser.mode === "dot" ? (
-                          <ellipse
-                            className="laser-dot laser-dot--active"
-                            cx={activeLaser.points.at(-1)?.x}
-                            cy={activeLaser.points.at(-1)?.y}
-                            rx={0.011 * (page.height / page.width)}
-                            ry="0.011"
-                          />
-                        ) : (
-                          <polyline
-                            className="laser-line laser-line--active"
-                            points={activeLaser.points.map((point) => `${point.x},${point.y}`).join(" ")}
-                          />
-                        )
-                      ) : null}
                       {visibleTool === "eraser" && eraserCursor?.page === page.page ? (
                         <ellipse
                           className="eraser-cursor"
@@ -6601,6 +6647,32 @@ export default function TutoringBoard() {
                             />
                           </g>
                         </g>
+                      ) : null}
+                    </svg>
+                    <svg
+                      className="ink-layer laser-layer"
+                      viewBox={`0 0 ${INK_SCALE} ${INK_SCALE * (page.height / page.width)}`}
+                      preserveAspectRatio="none"
+                      aria-hidden="true"
+                    >
+                      {pageLiveStrokes
+                        .filter((stroke) => stroke.id !== activeStrokeId && stroke.kind === "laser")
+                        .map((stroke) => (
+                          <LaserMark
+                            key={`laser-${stroke.id}`}
+                            points={stroke.points}
+                            aspect={page.height / page.width}
+                            mode={stroke.laserMode ?? "line"}
+                            fading={Boolean(stroke.laserFadeUntil)}
+                          />
+                        ))}
+                      {activeLaser && page.page === activeLaser.page ? (
+                        <LaserMark
+                          points={activeLaser.points}
+                          aspect={page.height / page.width}
+                          mode={activeLaser.mode}
+                          fading={false}
+                        />
                       ) : null}
                     </svg>
                     {remoteCursors
