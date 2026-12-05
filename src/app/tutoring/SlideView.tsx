@@ -28,7 +28,7 @@ type Units = { u: (emu: number) => string; pt: (hundredths: number) => string };
 const FONT_FALLBACK = `Calibri, Carlito, "Helvetica Neue", Arial, sans-serif`;
 
 /** Free, metric-compatible stand-ins for the Office fonts (Calibri, Cambria). */
-const OFFICE_FONTS_CSS =
+export const OFFICE_FONTS_CSS =
   "https://fonts.googleapis.com/css2?family=Caladea:ital,wght@0,400;0,700;1,400;1,700&family=Carlito:ital,wght@0,400;0,700;1,400;1,700&display=swap";
 
 function fontStack(font: string) {

@@ -523,6 +523,10 @@ function readLine(ln: Element | null, scope: Scope, placeholder?: string | null)
   };
 }
 
+function visibleLine(line: LineStyle | null | undefined): LineStyle | null {
+  return line && line.color ? line : null;
+}
+
 /* ------------------------------------------------------------ Text styles */
 
 type ParaProps = Partial<{
@@ -870,7 +874,7 @@ function readElement(node: Element, scope: ShapeScope, map: GroupMap): SlideElem
       kind: "image",
       image: { src, crop },
       geometry: readGeometry(spPr),
-      line: readLine(kid(spPr, "ln"), scope) ?? null,
+      line: visibleLine(readLine(kid(spPr, "ln"), scope)),
     };
   }
 
@@ -892,7 +896,8 @@ function readElement(node: Element, scope: ShapeScope, map: GroupMap): SlideElem
     if (line === undefined) line = themed;
     else if (line && themed && !line.color) line = { ...line, color: themed.color };
   }
-  if (line && !line.color) line = { ...line, color: "rgb(0, 0, 0)" };
+  // An <a:ln> with no fill and no themed line style draws nothing in PowerPoint.
+  if (line && !line.color) line = null;
 
   const fontRefColor = readColor(styleRef("fontRef"), scope.color);
   const text = readTextBody(kid(node, "txBody"), scope, {
@@ -1047,7 +1052,7 @@ function readTable(table: Element, scope: ShapeScope): TableModel {
                   : `rgb(${Math.round(255 - (255 - ar) * 0.2)}, ${Math.round(255 - (255 - ag) * 0.2)}, ${Math.round(255 - (255 - ab) * 0.2)})`,
             };
       }
-      const border = (name: string) => readLine(kid(tcPr, name), scope) ?? null;
+      const border = (name: string) => visibleLine(readLine(kid(tcPr, name), scope));
       const text = readTextBody(kid(cell, "txBody"), scope, {
         ph: null,
         layoutShape: null,

@@ -14,7 +14,7 @@ import type {
 } from "react";
 import type * as Y from "yjs";
 import { createPeerSync } from "./peerSync";
-import { isPowerPointFile, readPowerPoint, type Deck } from "./pptx";
+import { EMU_PER_PT, isPowerPointFile, readPowerPoint, type Deck } from "./pptx";
 import { SlideView, slideClicks } from "./SlideView";
 import {
   createStudentCode,
@@ -320,7 +320,7 @@ function dataUrlToBytes(value: string) {
 
 function getExportFileName(customName: string, documentName: string) {
   const requestedName = customName.trim();
-  const baseName = requestedName || `${documentName.replace(/\.pdf$/i, "")}-annotated`;
+  const baseName = requestedName || `${documentName.replace(/\.(pdf|pptx)$/i, "")}-annotated`;
   const safeName = baseName.replace(/[\\/:*?"<>|]+/g, "-").trim();
   return `${safeName.replace(/\.pdf$/i, "") || "annotated-document"}.pdf`;
 }
@@ -5037,7 +5037,40 @@ export default function TutoringBoard() {
 
     try {
       const rasterPages: RasterPdfPage[] = [];
-      if (targetKind === "pdf" && targetPdfFile) {
+      const targetDeck = targetDocument?.deck ?? null;
+      if (targetKind === "slides" && targetDeck) {
+        const { createSlideRasterizer } = await import("./slideExport");
+        const rasterizer = await createSlideRasterizer(targetDeck, 1920);
+        try {
+          for (let index = 0; index < targetDeck.slides.length; index += 1) {
+            const currentPage = index + 1;
+            const { canvas, context } = await rasterizer.draw(index);
+            const onPage = <T extends { documentId: string; page: number }>(item: T) =>
+              item.documentId === targetDocumentId && item.page === currentPage;
+            for (const image of images.filter(onPage)) {
+              const imageElement = await loadImage(image.src);
+              context.drawImage(
+                imageElement,
+                image.x * canvas.width,
+                image.y * canvas.height,
+                image.width * canvas.width,
+                image.height * canvas.height,
+              );
+            }
+            drawAnnotations(context, annotations.filter(onPage), canvas.width, canvas.height);
+            drawTextBoxes(context, textBoxes.filter(onPage), canvas.width, canvas.height);
+            rasterPages.push({
+              bytes: dataUrlToBytes(canvas.toDataURL("image/jpeg", 0.95)),
+              width: targetDeck.width / EMU_PER_PT,
+              height: targetDeck.height / EMU_PER_PT,
+              pixelWidth: canvas.width,
+              pixelHeight: canvas.height,
+            });
+          }
+        } finally {
+          rasterizer.dispose();
+        }
+      } else if (targetKind === "pdf" && targetPdfFile) {
         const pdfjs = (await import("pdfjs-dist/legacy/build/pdf.mjs")) as unknown as typeof import("pdfjs-dist/build/pdf.mjs");
         pdfjs.GlobalWorkerOptions.workerSrc = new URL(
           "pdfjs-dist/legacy/build/pdf.worker.mjs",
@@ -5818,14 +5851,12 @@ export default function TutoringBoard() {
                 <button
                   className="bar-button"
                   type="button"
-                  disabled={documentKind === "sample" || documentKind === "slides"}
+                  disabled={documentKind === "sample"}
                   onClick={() => openExportDialog()}
                   title={
                     documentKind === "sample"
                       ? "The sample worksheet is not an exportable PDF"
-                      : documentKind === "slides"
-                        ? "Exporting annotated slides isn't available yet"
-                        : "Export annotated PDF"
+                      : "Export annotated PDF"
                   }
                 >
                   <Icon name="download" />
@@ -6839,7 +6870,9 @@ export default function TutoringBoard() {
                 <span className="eyebrow">EXPORT DOCUMENT</span>
                 <h2 id="export-document-title">Export {documentPendingExport.name}</h2>
                 <p>
-                  Export the original PDF with all saved ink, images, and text placed on top.
+                  {documentPendingExport.kind === "slides"
+                    ? "Export every slide as a PDF page, with all animations shown and your ink, images, and text on top."
+                    : "Export the original PDF with all saved ink, images, and text placed on top."}
                 </p>
                 <label className="export-dialog__label" htmlFor="export-file-name">
                   File name <span>(optional)</span>
