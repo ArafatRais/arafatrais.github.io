@@ -736,7 +736,6 @@ function LaserMark({ points, aspect, mode, fading }: { points: Point[]; aspect: 
     const cy = last.y * INK_SCALE * aspect;
     return (
       <g className={className}>
-        <circle cx={cx} cy={cy} r={17} className="laser-mark__glow" />
         <circle cx={cx} cy={cy} r={10} className="laser-mark__halo" />
         <circle cx={cx} cy={cy} r={6} className="laser-mark__core" />
         <circle cx={cx} cy={cy} r={2.6} className="laser-mark__centre" />
@@ -746,10 +745,9 @@ function LaserMark({ points, aspect, mode, fading }: { points: Point[]; aspect: 
   const d = inkPath(points, aspect);
   return (
     <g className={className}>
-      <path d={d} strokeWidth={26} className="laser-mark__glow" />
-      <path d={d} strokeWidth={13} className="laser-mark__halo" />
-      <path d={d} strokeWidth={6.2} className="laser-mark__core" />
-      <path d={d} strokeWidth={2.4} className="laser-mark__centre" />
+      <path d={d} strokeWidth={9} vectorEffect="non-scaling-stroke" className="laser-mark__halo" />
+      <path d={d} strokeWidth={4} vectorEffect="non-scaling-stroke" className="laser-mark__core" />
+      <path d={d} strokeWidth={1.5} vectorEffect="non-scaling-stroke" className="laser-mark__centre" />
     </g>
   );
 }

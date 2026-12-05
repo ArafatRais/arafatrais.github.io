@@ -2120,7 +2120,6 @@ label:focus-within {
   stroke: none;
 }
 
-.laser-mark__glow { stroke: #ff3b4f; fill: #ff3b4f; opacity: 0.16; }
 .laser-mark__halo { stroke: #ff3b4f; fill: #ff3b4f; opacity: 0.38; }
 .laser-mark__core { stroke: #ff2d45; fill: #ff2d45; }
 .laser-mark__centre { stroke: #ffe4e7; fill: #ffe4e7; }
