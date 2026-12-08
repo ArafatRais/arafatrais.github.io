@@ -3790,29 +3790,6 @@ label:focus-within {
   min-width: 0;
 }
 
-.board-bar__check {
-  align-items: center;
-  color: var(--muted);
-  cursor: pointer;
-  display: inline-flex;
-  font-family: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.54rem;
-  gap: 5px;
-  line-height: 1;
-  white-space: nowrap;
-}
-
-.board-bar__check:has(input:checked) {
-  color: var(--accent);
-}
-
-.board-bar__check input {
-  accent-color: var(--accent);
-  height: 12px;
-  margin: 0;
-  width: 12px;
-}
-
 .board-bar__side--end {
   justify-content: flex-end;
   margin-left: auto;

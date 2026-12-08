@@ -459,9 +459,6 @@ function createImageId() {
   return `image-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-/** A bullet point at the start of a line of text. */
-const BULLET = "•  ";
-
 function createTextBoxId() {
   return `text-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -1263,11 +1260,6 @@ export default function TutoringBoard() {
   /** Opened from the "another tutor device" link: joins the room's board instead of restoring one. */
   const [secondDevice, setSecondDevice] = useState(false);
   const secondDeviceRef = useRef(false);
-  /** Which tutor device the student follows, and whether both tutor devices mirror each other. */
-  const [followDevice, setFollowDevice] = useState<"main" | "second">("main");
-  const [mirrorTutors, setMirrorTutors] = useState(false);
-  const [secondDeviceJoined, setSecondDeviceJoined] = useState(false);
-  const applyMirrorViewRef = useRef<(view: FollowView, zoom: number) => void>(() => undefined);
   /** Identifies this browser among the tutor's devices, to know which one leads the student's view. */
   const deviceIdRef = useRef("");
   /** Tabs this device closed, so the other tutor device's list does not bring them back. */
@@ -1494,19 +1486,6 @@ export default function TutoringBoard() {
   useEffect(() => {
     zoomRef.current = zoom;
   }, [zoom]);
-
-  // A text box drag whose release the handle missed ends on any release.
-  useEffect(() => {
-    const end = (event: globalThis.PointerEvent) => {
-      if (textDragRef.current?.pointerId === event.pointerId) textDragRef.current = null;
-    };
-    window.addEventListener("pointerup", end);
-    window.addEventListener("pointercancel", end);
-    return () => {
-      window.removeEventListener("pointerup", end);
-      window.removeEventListener("pointercancel", end);
-    };
-  }, []);
 
   // Close the tool settings menu on a tap elsewhere or a tool change.
   useEffect(() => {
@@ -2463,15 +2442,8 @@ export default function TutoringBoard() {
 
   /** Whether this tutor device is the one the student's view follows. */
   const leadsStudentView = useCallback(() => {
-    const session = syncContextRef.current?.session;
-    if (!session) return true;
-    if (session.get("mirrorTutors") === true) {
-      // Mirrored: the device used last drives the other device and the student.
-      const leader = session.get("leader");
-      return !leader || leader === deviceIdRef.current;
-    }
-    const target = session.get("followDevice") === "second" ? "second" : "main";
-    return target === (secondDeviceRef.current ? "second" : "main");
+    const leader = syncContextRef.current?.session.get("leader");
+    return !leader || leader === deviceIdRef.current;
   }, []);
 
   const syncTutorViewport = useCallback(() => {
@@ -2509,7 +2481,6 @@ export default function TutoringBoard() {
           Math.abs(previous.w - view.w) > 0.002 ||
           Math.abs(previous.h - view.h) > 0.002;
         if (changed) context.session.set("view", view);
-        if (context.session.get("tutorZoom") !== zoomRef.current) context.session.set("tutorZoom", zoomRef.current);
         if (context.session.get("page") !== view.page) context.session.set("page", view.page);
       }
     });
@@ -2530,11 +2501,10 @@ export default function TutoringBoard() {
     scheduleTutorViewportSync();
   }, [role, scheduleTutorViewportSync, zoom, pdfPagePreviews.length, activeDocumentId]);
 
-  /** While the tutor devices mirror each other, the one being used leads. */
+  /** The device being used takes over the student's view (two tutor devices). */
   const claimStudentView = useCallback(() => {
     const context = syncContextRef.current;
     if (roleRef.current !== "tutor" || !context) return;
-    if (context.session.get("mirrorTutors") !== true) return;
     if (context.session.get("leader") === deviceIdRef.current) return;
     context.session.set("leader", deviceIdRef.current);
     scheduleTutorViewportSync();
@@ -2794,36 +2764,6 @@ export default function TutoringBoard() {
     zoomRef.current = next;
     setZoom(next);
   };
-
-  /**
-   * Mirror the other tutor device: show the same part of the same page. The
-   * visible width is matched (screens differ in shape), with the top-left
-   * corner of that area at the top-left of this screen.
-   */
-  const applyMirrorView = (view: FollowView, leaderZoom: number) => {
-    const stage = stageRef.current;
-    const element = pageElementsRef.current.get(view.page);
-    if (!stage || !element || view.documentId !== activeDocumentIdRef.current) return;
-    const rect = element.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const current = zoomRef.current;
-    const wanted = view.w >= 0.995 ? leaderZoom : (current * stage.clientWidth) / (view.w * rect.width);
-    const next = Math.min(BOARD_MAX_ZOOM, Math.max(BOARD_MIN_ZOOM, Number(wanted.toFixed(3))));
-    const stageRect = stage.getBoundingClientRect();
-    const ax = stageRect.left + stage.clientLeft;
-    const ay = stageRect.top + stage.clientTop;
-    if (Math.abs(next - current) < 0.005) {
-      stage.scrollLeft += rect.left + view.x * rect.width - ax;
-      stage.scrollTop += rect.top + view.y * rect.height - ay;
-      return;
-    }
-    zoomAnchorRef.current = { page: view.page, fx: view.x, fy: view.y, ax, ay };
-    zoomRef.current = next;
-    setZoom(next);
-  };
-  useEffect(() => {
-    applyMirrorViewRef.current = applyMirrorView;
-  });
 
   const handleStageWheel = (event: WheelEvent<HTMLDivElement>) => {
     if (followLockedRef.current) {
@@ -3293,35 +3233,11 @@ export default function TutoringBoard() {
           studentCanEditRef.current = sharedCanEdit;
           setStudentViewMode(sharedViewMode);
           setStudentCanEdit(sharedCanEdit);
-          const mirrored = syncContext.session.get("mirrorTutors") === true;
-          setFollowDevice(syncContext.session.get("followDevice") === "second" ? "second" : "main");
-          setMirrorTutors(mirrored);
-          setSecondDeviceJoined(syncContext.session.get("secondDeviceJoined") === true);
-          if (roleRef.current === "tutor" && secondDeviceRef.current && syncContext.session.get("secondDeviceJoined") !== true) {
-            syncContext.session.set("secondDeviceJoined", true);
-          }
 
           // Another tutor device changed something (or this one just joined
           // as a second device): take its tabs, document and slide.
           if (roleRef.current === "tutor" && (event || secondDeviceRef.current)) {
-            const keys = event?.keysChanged ?? new Set(["documents", "documentId", "page", "slideStep", "view"]);
-            // A change of who leads: the new leader puts its view in place.
-            if (
-              (keys.has("followDevice") || keys.has("mirrorTutors") || keys.has("leader")) &&
-              leadsStudentView()
-            ) {
-              window.requestAnimationFrame(() => syncTutorViewport());
-            }
-            // Mirrored and not the device in use: show what the other device shows.
-            const mirrorView =
-              mirrored && !leadsStudentView() && (keys.has("view") || keys.has("tutorZoom") || keys.has("leader"))
-                ? readFollowView(syncContext.session.get("view"))
-                : null;
-            const applyMirror = () => {
-              if (!mirrorView) return;
-              const leaderZoom = Number(syncContext.session.get("tutorZoom"));
-              applyMirrorViewRef.current(mirrorView, Number.isFinite(leaderZoom) ? leaderZoom : 1);
-            };
+            const keys = event?.keysChanged ?? new Set(["documents", "documentId", "page", "slideStep"]);
             if (keys.has("documents")) adoptTutorTabs(syncContext.session.get("documents"));
             const sharedId = String(syncContext.session.get("documentId") ?? "");
             if (keys.has("documentId") && sharedId && sharedId !== activeDocumentIdRef.current) {
@@ -3329,14 +3245,6 @@ export default function TutoringBoard() {
               // A file still on its way opens when it arrives (readPdf).
               if (known && (known.kind === "blank" || known.kind === "sample" || known.file)) {
                 activateDocumentRef.current?.(sharedId, true, true);
-              }
-              if (mirrored && !leadsStudentView()) {
-                // Once the switched-to document is laid out, match the other device.
-                window.setTimeout(() => {
-                  const view = readFollowView(syncContext.session.get("view"));
-                  const leaderZoom = Number(syncContext.session.get("tutorZoom"));
-                  if (view) applyMirrorViewRef.current(view, Number.isFinite(leaderZoom) ? leaderZoom : 1);
-                }, 400);
               }
               return;
             }
@@ -3353,9 +3261,6 @@ export default function TutoringBoard() {
               const step = Number.isFinite(sharedStep) ? sharedStep : 0;
               slideStepRef.current = step;
               setSlideStep(step);
-              window.requestAnimationFrame(applyMirror);
-            } else {
-              applyMirror();
             }
             return;
           }
@@ -3623,11 +3528,8 @@ export default function TutoringBoard() {
         }
 
         if (roleRef.current === "tutor" && !secondDeviceRef.current) {
-          // A fresh start: the student follows this device until told otherwise.
+          // The device opened first leads the student's view until the other is used.
           syncContext.session.set("leader", deviceIdRef.current);
-          syncContext.session.set("followDevice", "main");
-          syncContext.session.set("mirrorTutors", false);
-          syncContext.session.set("secondDeviceJoined", false);
           if (!syncContext.session.has("viewMode")) {
             syncContext.session.set("viewMode", "follow");
           }
@@ -3686,7 +3588,7 @@ export default function TutoringBoard() {
         if (syncContextRef.current === context) syncContextRef.current = null;
       }
     };
-  }, [leadsStudentView, loadDocumentFile, publishPdf, renderPdfPage, renderPdfPages, sessionCode, showSlidesDocument, syncTutorViewport]);
+  }, [loadDocumentFile, publishPdf, renderPdfPage, renderPdfPages, sessionCode, showSlidesDocument, syncTutorViewport]);
 
   useEffect(() => {
     const stage = stageRef.current;
@@ -4207,75 +4109,6 @@ export default function TutoringBoard() {
     updateSelectedTextBoxes({ fontSize: next });
   };
 
-  /** Replace a text box's text while editing, then put the caret back. */
-  const replaceEditingText = (textBoxId: string, value: string, caret: number, caretEnd = caret) => {
-    updateTextBox(textBoxId, value);
-    window.requestAnimationFrame(() => {
-      const editor = textEditorRef.current;
-      if (!editor) return;
-      editor.focus();
-      editor.setSelectionRange(caret, caretEnd);
-    });
-  };
-
-  /** Bullets on or off: the lines under the caret while typing, or every line of the selected text. */
-  const toggleBullets = () => {
-    const editor = textEditorRef.current;
-    if (editingTextId && editor) {
-      const value = editor.value;
-      const start = value.lastIndexOf("\n", editor.selectionStart - 1) + 1;
-      const endBreak = value.indexOf("\n", editor.selectionEnd);
-      const end = endBreak === -1 ? value.length : endBreak;
-      const lines = value.slice(start, end).split("\n");
-      const removing = lines.every((line) => line.startsWith(BULLET));
-      const changed = lines.map((line) => (removing ? line.slice(BULLET.length) : line.startsWith(BULLET) ? line : BULLET + line));
-      const block = changed.join("\n");
-      replaceEditingText(editingTextId, value.slice(0, start) + block + value.slice(end), start + block.length);
-      return;
-    }
-    const targets = textBoxesRef.current.filter((textBox) => selectedIds.includes(textBox.id));
-    if (targets.length === 0) return;
-    const removing = targets.every((textBox) => textBox.text.split("\n").every((line) => !line || line.startsWith(BULLET)));
-    pushHistory();
-    const context = syncContextRef.current;
-    const updated = new Map(
-      targets.map((textBox) => [
-        textBox.id,
-        {
-          ...textBox,
-          text: textBox.text
-            .split("\n")
-            .map((line) => (!line ? line : removing ? line.replace(BULLET, "") : line.startsWith(BULLET) ? line : BULLET + line))
-            .join("\n"),
-        },
-      ]),
-    );
-    const nextTextBoxes = textBoxesRef.current.map((textBox) => updated.get(textBox.id) ?? textBox);
-    setTextBoxesNow(nextTextBoxes);
-    context?.doc.transact(() => updated.forEach((textBox) => context.textBoxes.set(textBox.id, textBox)));
-  };
-
-  /** Enter continues a bulleted list; Enter on an empty bullet ends it. */
-  const handleTextEditorKey = (event: KeyboardEvent<HTMLTextAreaElement>, textBoxId: string) => {
-    if (event.key !== "Enter" || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return false;
-    const editor = event.currentTarget;
-    const value = editor.value;
-    const caret = editor.selectionStart;
-    if (caret !== editor.selectionEnd) return false;
-    const lineStart = value.lastIndexOf("\n", caret - 1) + 1;
-    const line = value.slice(lineStart, caret);
-    if (!line.startsWith(BULLET)) return false;
-    event.preventDefault();
-    if (line === BULLET) {
-      // An empty bullet: end the list here.
-      replaceEditingText(textBoxId, value.slice(0, lineStart) + value.slice(caret), lineStart);
-      return true;
-    }
-    const insert = "\n" + BULLET;
-    replaceEditingText(textBoxId, value.slice(0, caret) + insert + value.slice(caret), caret + insert.length);
-    return true;
-  };
-
   const deleteTextBox = (textBoxId: string) => {
     const textBox = textBoxesRef.current.find((candidate) => candidate.id === textBoxId);
     if (!textBox) return;
@@ -4321,7 +4154,7 @@ export default function TutoringBoard() {
     // Font size is stored relative to page width; convert one line to a
     // fraction of page height so the caret lands on the click point.
     const lineHeight = textFontSize * 1.25 * pageAspect;
-    const width = Math.min(0.7, Math.max(0.16, 0.98 - point.x));
+    const width = Math.min(0.42, Math.max(0.16, 0.98 - point.x));
     const textBox: TextBox = {
       id: createTextBoxId(),
       documentId: activeDocumentId,
@@ -4389,12 +4222,6 @@ export default function TutoringBoard() {
   const handleTextBoxPointerMove = (event: PointerEvent<HTMLElement>) => {
     const drag = textDragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
-    // The button was released somewhere the handle never heard about (it
-    // re-rendered away mid-click): a plain hover must not keep dragging.
-    if (event.buttons === 0) {
-      textDragRef.current = null;
-      return;
-    }
     event.stopPropagation();
     const deltaX = event.clientX - drag.startX;
     const deltaY = event.clientY - drag.startY;
@@ -5244,33 +5071,6 @@ export default function TutoringBoard() {
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
   }, [canEdit]);
-
-  const updateFollowDevice = (next: "main" | "second") => {
-    const session = syncContextRef.current?.session;
-    if (role !== "tutor" || !session) return;
-    setFollowDevice(next);
-    session.set("followDevice", next);
-    if (leadsStudentView()) scheduleTutorViewportSync();
-    const mine = (secondDevice ? "second" : "main") === next;
-    setNotice(mine ? "The student now follows this device." : "The student now follows your other device.");
-  };
-
-  const updateMirrorTutors = (next: boolean) => {
-    const session = syncContextRef.current?.session;
-    if (role !== "tutor" || !session) return;
-    setMirrorTutors(next);
-    session.doc?.transact(() => {
-      session.set("mirrorTutors", next);
-      // Whatever this device shows becomes what both show.
-      if (next) session.set("leader", deviceIdRef.current);
-    });
-    scheduleTutorViewportSync();
-    setNotice(
-      next
-        ? "Both of your devices now show the same view. The one you use leads."
-        : "Your devices move independently again.",
-    );
-  };
 
   const updateStudentViewMode = (nextMode: StudentViewMode) => {
     if (role !== "tutor") return;
@@ -6272,40 +6072,6 @@ export default function TutoringBoard() {
                     Free
                   </button>
                 </div>
-                {secondDevice || secondDeviceJoined ? (
-                  <>
-                    {mirrorTutors || studentViewMode === "free" ? null : (
-                      <div className="document-tabbar__mode-switch" role="group" aria-label="Device the student follows">
-                        <button
-                          className={followDevice === "main" ? "document-tabbar__mode--active" : ""}
-                          type="button"
-                          aria-pressed={followDevice === "main"}
-                          onClick={() => updateFollowDevice("main")}
-                          title="The student follows your main device"
-                        >
-                          {secondDevice ? "Main device" : "This device"}
-                        </button>
-                        <button
-                          className={followDevice === "second" ? "document-tabbar__mode--active" : ""}
-                          type="button"
-                          aria-pressed={followDevice === "second"}
-                          onClick={() => updateFollowDevice("second")}
-                          title="The student follows your second device"
-                        >
-                          {secondDevice ? "This device" : "Other device"}
-                        </button>
-                      </div>
-                    )}
-                    <label className="board-bar__check" title="Both of your devices show the same view; the one you use leads">
-                      <input
-                        type="checkbox"
-                        checked={mirrorTutors}
-                        onChange={(event) => updateMirrorTutors(event.target.checked)}
-                      />
-                      <span>Mirror devices</span>
-                    </label>
-                  </>
-                ) : null}
                 {studentViewMode === "free" ? (
                   <button
                     className="bar-button bar-button--accent"
@@ -6539,16 +6305,6 @@ export default function TutoringBoard() {
                     onClick={() => changeTextSize(1)}
                   >
                     A<span aria-hidden="true">+</span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Bullet points"
-                    title="Bullet points (or type - and a space)"
-                    disabled={!canEdit}
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={toggleBullets}
-                  >
-                    •&thinsp;≡
                   </button>
                 </div>
               ) : null}
@@ -6835,24 +6591,10 @@ export default function TutoringBoard() {
                                 value={textBox.text}
                                 rows={1}
                                 spellCheck
-                                onChange={(event) => {
-                                  const { value, selectionStart } = event.target;
-                                  const lineStart = value.lastIndexOf("\n", selectionStart - 1) + 1;
-                                  // "- " or "* " at the start of a line becomes a bullet.
-                                  if (selectionStart - lineStart === 2 && /^[-*] $/.test(value.slice(lineStart, selectionStart))) {
-                                    replaceEditingText(
-                                      textBox.id,
-                                      value.slice(0, lineStart) + BULLET + value.slice(selectionStart),
-                                      lineStart + BULLET.length,
-                                    );
-                                    return;
-                                  }
-                                  updateTextBox(textBox.id, value);
-                                }}
+                                onChange={(event) => updateTextBox(textBox.id, event.target.value)}
                                 onBlur={() => finishTextEditing(textBox.id)}
                                 onPointerDown={(event) => event.stopPropagation()}
                                 onKeyDown={(event) => {
-                                  if (handleTextEditorKey(event, textBox.id)) return;
                                   if (
                                     event.key === "Escape" ||
                                     (event.key === "Enter" && (event.metaKey || event.ctrlKey))
