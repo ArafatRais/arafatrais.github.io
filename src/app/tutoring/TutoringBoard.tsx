@@ -2308,6 +2308,17 @@ export default function TutoringBoard() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [annotations, boardHydrated, images, openDocuments, activeDocumentId, paperMeta, role, sessionCode, textBoxes]);
 
+  // Save, then load a fresh copy of the page: a changed address skips the
+  // browser's cached page, and the board comes back from storage and peers.
+  const hardRefresh = async () => {
+    if (role === "tutor" && !secondDeviceRef.current && boardHydrated) {
+      await persistWorkspace(sessionCode, workspaceSignature() !== hydratedSignatureRef.current);
+    }
+    const url = new URL(window.location.href);
+    url.searchParams.set("v", Date.now().toString(36));
+    window.location.replace(url.toString());
+  };
+
   const switchRoom = async (nextCode: string, lesson?: LessonRecord) => {
     if (role !== "tutor") return;
     if (nextCode === sessionCode) {
@@ -6238,6 +6249,15 @@ export default function TutoringBoard() {
                 />
                 <span>{connectionLabel}</span>
               </span>
+              <button
+                className="bar-button"
+                type="button"
+                onClick={() => void hardRefresh()}
+                title="Save and reload a fresh copy of the board"
+              >
+                <Icon name="refresh" />
+                <span>Refresh</span>
+              </button>
               {role === "tutor" || rolePreviewActive ? (
                 <div className="role-switch" role="group" aria-label="Switch board view">
                   <button
