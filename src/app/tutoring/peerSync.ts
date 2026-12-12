@@ -116,7 +116,10 @@ const MESSAGE_PART = 2;
 const PART_BYTES = 12 * 1024;
 const PART_HEADER = 13;
 const STALLED_TRANSFER_MS = 20000;
-const RTC_ORIGIN = Symbol("tutoring-webrtc");
+/** Marks a change that arrived over WebRTC, and from which peer. */
+class RtcOrigin {
+  constructor(readonly peerId: string) {}
+}
 const BROADCAST_ORIGIN = Symbol("tutoring-broadcast");
 const APP_ID = "arafatrais.github.io/tutoring";
 
@@ -195,8 +198,19 @@ export async function createPeerSync(
   let sendRtcPresence: ((presence: Presence) => void) | null = null;
 
   const handleDocUpdate = (update: Uint8Array, origin: unknown) => {
-    if (origin !== RTC_ORIGIN && rtcPeers.size > 0) {
-      sendRtc?.(frame(MESSAGE_UPDATE, update));
+    if (rtcPeers.size > 0) {
+      if (origin instanceof RtcOrigin) {
+        // Pass on what one peer sent to everyone else. With three devices
+        // (two tutor screens and a student) a direct link can drop while the
+        // others stay up; relaying keeps every device complete. Yjs only
+        // reports an update that changed something, so a copy arriving by a
+        // second route stops there instead of bouncing around.
+        rtcPeers.forEach((peerId) => {
+          if (peerId !== origin.peerId) sendRtc?.(frame(MESSAGE_UPDATE, update), peerId);
+        });
+      } else {
+        sendRtc?.(frame(MESSAGE_UPDATE, update));
+      }
     }
     if (origin !== BROADCAST_ORIGIN && broadcastPeers.size > 0) {
       sendBroadcast?.({ from: selfId, kind: "update", data: update });
@@ -378,7 +392,7 @@ export async function createPeerSync(
         if (rtcPeers.size === 0) return;
         const vector = YLib.encodeStateVector(doc);
         rtcPeers.forEach((peerId) => sendRtc?.(frame(MESSAGE_STATE_VECTOR, vector), peerId));
-      }, 15000);
+      }, 5000);
       cleanups.push(() => window.clearInterval(antiEntropy));
 
       const reportProgress = () => {
@@ -506,7 +520,7 @@ export async function createPeerSync(
           if (bytes[0] === MESSAGE_STATE_VECTOR) {
             sendRtc?.(frame(MESSAGE_UPDATE, YLib.encodeStateAsUpdate(doc, payload)), peerId);
           } else if (bytes[0] === MESSAGE_UPDATE) {
-            YLib.applyUpdate(doc, payload, RTC_ORIGIN);
+            YLib.applyUpdate(doc, payload, new RtcOrigin(peerId));
             // Yjs holds back changes that arrive after one it never got. If
             // that happens, ask straight away for everything we are missing.
             const store = (doc as unknown as { store: { pendingStructs: unknown; pendingDs: unknown } }).store;
