@@ -1146,28 +1146,6 @@ export default function TutoringBoard() {
   const [notice, setNotice] = useState("");
   // A newer deploy exists than the one this page was loaded from.
   const [updateAvailable, setUpdateAvailable] = useState<string | null>(null);
-  useEffect(() => {
-    if (BUILD_ID === "dev") return;
-    const check = () => {
-      void fetch(`/tutoring/version.json?t=${Date.now()}`, { cache: "no-store" })
-        .then((response) => (response.ok ? response.json() : null))
-        .then((data: { build?: string } | null) => {
-          if (data?.build && data.build !== BUILD_ID) setUpdateAvailable(data.build);
-        })
-        .catch(() => undefined);
-    };
-    check();
-    const onVisible = () => {
-      if (document.visibilityState === "visible") check();
-    };
-    document.addEventListener("visibilitychange", onVisible);
-    const timer = window.setInterval(check, 5 * 60 * 1000);
-    return () => {
-      document.removeEventListener("visibilitychange", onVisible);
-      window.clearInterval(timer);
-    };
-  }, []);
-
   // `?debug=1`: an on-screen connection log, for devices without a console.
   const [debugLines, setDebugLines] = useState<string[]>([]);
   const [debugOpen, setDebugOpen] = useState(true);
@@ -1368,6 +1346,73 @@ export default function TutoringBoard() {
     snapshot: BoardSnapshot;
     created: boolean;
   } | null>(null);
+
+  const updateAvailableRef = useRef<string | null>(null);
+  useEffect(() => {
+    updateAvailableRef.current = updateAvailable;
+  }, [updateAvailable]);
+  const checkForUpdateRef = useRef<() => void>(() => undefined);
+  useEffect(() => {
+    if (BUILD_ID === "dev") return;
+    const loadedAt = Date.now();
+    let reloading = false;
+    const reload = (build: string) => {
+      if (reloading) return;
+      // Already reloaded once for this version and still old (a stale server
+      // cache): leave it to the banner rather than reloading in a loop.
+      const key = "tutoring-reloaded-for";
+      if (window.sessionStorage.getItem(key) === build) return;
+      window.sessionStorage.setItem(key, build);
+      reloading = true;
+      // A changed address skips the browser's cached copy of the page.
+      const url = new URL(window.location.href);
+      url.searchParams.set("v", build.slice(0, 7));
+      window.location.replace(url.toString());
+    };
+    // Never in the middle of a stroke or while typing.
+    const busy = () => currentStrokeRef.current.length > 0 || textEditSessionRef.current !== null;
+    let waitTimer: number | null = null;
+    const act = (build: string) => {
+      setUpdateAvailable(build);
+      // Just opened (an old cached copy) or not being looked at: reload now.
+      // A student's board comes straight back from the tutor, so they reload
+      // as soon as they pause; the tutor gets the banner instead.
+      const quiet = Date.now() - loadedAt < 30_000 || document.visibilityState === "hidden";
+      if (quiet || roleRef.current === "student") {
+        if (!busy()) {
+          reload(build);
+          return;
+        }
+        if (waitTimer === null) {
+          waitTimer = window.setInterval(() => {
+            if (!busy()) reload(build);
+          }, 1000);
+        }
+      }
+    };
+    const check = () => {
+      void fetch(`/tutoring/version.json?t=${Date.now()}`, { cache: "no-store" })
+        .then((response) => (response.ok ? response.json() : null))
+        .then((data: { build?: string } | null) => {
+          if (data?.build && data.build !== BUILD_ID) act(data.build);
+        })
+        .catch(() => undefined);
+    };
+    checkForUpdateRef.current = check;
+    check();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") check();
+      else if (updateAvailableRef.current) act(updateAvailableRef.current);
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    const timer = window.setInterval(check, 60 * 1000);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.clearInterval(timer);
+      if (waitTimer !== null) window.clearInterval(waitTimer);
+    };
+  }, []);
+
   const textDragRef = useRef<{
     id: string;
     pointerId: number;
@@ -3293,6 +3338,11 @@ export default function TutoringBoard() {
           studentCanEditRef.current = sharedCanEdit;
           setStudentViewMode(sharedViewMode);
           setStudentCanEdit(sharedCanEdit);
+          const sharedBuild = syncContext.session.get("build");
+          if (typeof sharedBuild === "string" && sharedBuild !== BUILD_ID && BUILD_ID !== "dev") {
+            // Someone here is on a different version: see whether this page is the old one.
+            checkForUpdateRef.current();
+          }
           const mirrored = syncContext.session.get("mirrorTutors") === true;
           setFollowDevice(syncContext.session.get("followDevice") === "second" ? "second" : "main");
           setMirrorTutors(mirrored);
@@ -3622,6 +3672,7 @@ export default function TutoringBoard() {
           previousPeerCount = totalPeers;
         }
 
+        if (roleRef.current === "tutor" && BUILD_ID !== "dev") syncContext.session.set("build", BUILD_ID);
         if (roleRef.current === "tutor" && !secondDeviceRef.current) {
           // A fresh start: the student follows this device until told otherwise.
           syncContext.session.set("leader", deviceIdRef.current);
