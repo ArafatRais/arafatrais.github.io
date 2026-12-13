@@ -43,6 +43,8 @@ export type Presence = {
   y: number;
   visible: boolean;
   editingTextId: string | null;
+  /** Which tutor device sent it; students leave it out. */
+  device?: "main" | "second";
 };
 
 type YModule = typeof Y;

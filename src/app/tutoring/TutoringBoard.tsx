@@ -1194,7 +1194,7 @@ export default function TutoringBoard() {
   const inkColor = inkChoice ?? (role === "student" ? STUDENT_INK : TUTOR_INK);
   const [inkWidth, setInkWidth] = useState(0.0045);
   const [highlighterWidth, setHighlighterWidth] = useState(0.018);
-  const [eraserMode, setEraserMode] = useState<EraserMode>("standard");
+  const [eraserMode, setEraserMode] = useState<EraserMode>("stroke");
   const [eraserSize, setEraserSize] = useState(0.024);
   const [laserMode, setLaserMode] = useState<LaserMode>("line");
   const [textFontSize, setTextFontSize] = useState(0.026);
@@ -3173,7 +3173,12 @@ export default function TutoringBoard() {
         });
         const provider: PeerSync = {
           destroy: () => void providerPromise.then((sync) => sync.destroy()),
-          sendPresence: (presence) => resolvedSync?.sendPresence(presence),
+          sendPresence: (presence) =>
+            resolvedSync?.sendPresence(
+              presence.role === "tutor"
+                ? { ...presence, device: secondDeviceRef.current ? "second" : "main" }
+                : presence,
+            ),
           resync: () => resolvedSync?.resync(),
           requestFile: (fileId) => {
             if (resolvedSync) resolvedSync.requestFile(fileId);
@@ -3750,29 +3755,53 @@ export default function TutoringBoard() {
     };
   }, [leadsStudentView, loadDocumentFile, publishPdf, renderPdfPage, renderPdfPages, sessionCode, showSlidesDocument, syncTutorViewport]);
 
+  // The page number is the page taking up most of the visible board. Pages
+  // are often taller than the screen, so this measures on every scroll
+  // rather than waiting for a page to cross a fixed share of the view.
+  const pageNumberRef = useRef(pageNumber);
+  useEffect(() => {
+    pageNumberRef.current = pageNumber;
+  }, [pageNumber]);
   useEffect(() => {
     const stage = stageRef.current;
-    if (!stage || typeof IntersectionObserver === "undefined") return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        const visiblePage = entries
-          .filter((entry) => entry.isIntersecting)
-          .sort((left, right) => right.intersectionRatio - left.intersectionRatio)[0];
-        if (!visiblePage) return;
-        const nextPage = Number((visiblePage.target as HTMLElement).dataset.page);
-        if (!Number.isInteger(nextPage) || nextPage === pageNumber) return;
-        setPageNumber(nextPage);
-        activePointerPageRef.current = nextPage;
-        setSelectedIds([]);
-        if (roleRef.current === "tutor" && leadsStudentView()) {
-          syncContextRef.current?.session.set("page", nextPage);
+    if (!stage) return;
+    let frame: number | null = null;
+    const measure = () => {
+      frame = null;
+      // A following student's page comes from the tutor.
+      if (followLockedRef.current) return;
+      const view = stage.getBoundingClientRect();
+      let best = 0;
+      let bestShown = 0;
+      pageElementsRef.current.forEach((element, page) => {
+        const rect = element.getBoundingClientRect();
+        const shown = Math.min(rect.bottom, view.bottom) - Math.max(rect.top, view.top);
+        if (shown > bestShown + 1) {
+          best = page;
+          bestShown = shown;
         }
-      },
-      { root: stage, rootMargin: "-35% 0px -35% 0px", threshold: [0.25, 0.5, 0.75] },
-    );
-    pageElementsRef.current.forEach((element) => observer.observe(element));
-    return () => observer.disconnect();
-  }, [activeDocumentId, documentKind, leadsStudentView, pageNumber, pdfPagePreviews.length]);
+      });
+      if (!best || best === pageNumberRef.current) return;
+      pageNumberRef.current = best;
+      setPageNumber(best);
+      activePointerPageRef.current = best;
+      setSelectedIds([]);
+      if (roleRef.current === "tutor" && leadsStudentView()) {
+        syncContextRef.current?.session.set("page", best);
+      }
+    };
+    const schedule = () => {
+      if (frame === null) frame = window.requestAnimationFrame(measure);
+    };
+    schedule();
+    stage.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule);
+    return () => {
+      stage.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
+      if (frame !== null) window.cancelAnimationFrame(frame);
+    };
+  }, [activeDocumentId, documentKind, leadsStudentView, pdfPagePreviews.length, zoom]);
 
   const sendPresence = (update: Partial<Presence>, immediate = false) => {
     const previous = lastPresenceRef.current;
@@ -3804,6 +3833,24 @@ export default function TutoringBoard() {
       }
     }, 50);
   };
+
+  // Let the others know who is here (student, main or second tutor device),
+  // even while nobody moves a pointer.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const presence: Presence = lastPresenceRef.current ?? {
+        role: roleRef.current,
+        documentId: activeDocumentIdRef.current,
+        page: 1,
+        x: 0,
+        y: 0,
+        visible: false,
+        editingTextId: null,
+      };
+      syncContextRef.current?.provider.sendPresence({ ...presence, role: roleRef.current });
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const handlePagePointerMove = (event: PointerEvent<HTMLElement>, page: number) => {
     if (event.pointerType === "touch") return;
@@ -5902,10 +5949,30 @@ export default function TutoringBoard() {
           : role === "student"
             ? "Your board is open. Waiting for the tutor to connect."
             : "Room is open. Waiting for a student to join.";
+  // Who is on the other end, from the presence each device sends.
+  const presentOthers = Object.values(remotePresence).filter(
+    (presence) => presenceClock - presence.at < 8000,
+  );
+  const studentHere = presentOthers.some((presence) => presence.role === "student");
+  const otherTutorDevice = secondDevice ? "main" : "second";
+  const otherTutorHere = presentOthers.some(
+    (presence) => presence.role === "tutor" && (presence.device ?? "main") === otherTutorDevice,
+  );
+  const connectedParties =
+    role === "student"
+      ? presentOthers.some((presence) => presence.role === "tutor")
+        ? ["Tutor"]
+        : []
+      : [
+          ...(studentHere ? ["Student"] : []),
+          ...(otherTutorHere ? [otherTutorDevice === "second" ? "Second device" : "Main device"] : []),
+        ];
   const connectionLabel = isUnjoinedStudent
     ? "Enter code"
     : connectionStatus === "connected"
-      ? "Connected"
+      ? connectedParties.length > 0
+        ? `${connectedParties.map((party, index) => (index === 0 ? party : party.toLowerCase())).join(" + ")} connected`
+        : "Connected"
       : connectionStatus === "offline"
         ? "Offline"
         : connectionStatus === "starting"
@@ -5913,6 +5980,10 @@ export default function TutoringBoard() {
           : role === "student"
             ? "Waiting for tutor"
             : "Waiting for student";
+  const connectionTitle =
+    connectionStatus === "connected" && role === "tutor" && !studentHere
+      ? `${connectionDescription} The student is not connected.`
+      : connectionDescription;
   const showDetails = role === "tutor" && detailsVisible;
   const documentTabs = openDocuments;
   const studentLocked = role === "student" && studentViewMode === "follow";
@@ -6241,7 +6312,7 @@ export default function TutoringBoard() {
               ) : null}
               <span
                 className="header-status document-tabbar__status"
-                title={connectionDescription}
+                title={connectionTitle}
                 aria-label={`Connection status: ${connectionLabel}. ${connectionDescription}`}
               >
                 <span
