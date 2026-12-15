@@ -151,6 +151,30 @@ function toBytes(data: unknown): Uint8Array | null {
   return null;
 }
 
+/*
+ * A link can stop carrying messages while the browser still calls it
+ * connected (Wi-Fi changes, an iPad that slept). Everyone sends something at
+ * least every 5 seconds, so silence, or a peer that stays behind although we
+ * keep sending, means the link is dead and has to be made again.
+ */
+const CHECK_MS = 2000;
+const SILENT_MS = 11000;
+const BEHIND_MS = 25000;
+/** After waking up, how long a peer has to answer before the link is remade. */
+const PROBE_MS = 5000;
+/** How long a remade link may take before the whole room is joined again. */
+const RELINK_MS = 12000;
+
+type LinkHealth = {
+  heardAt: number;
+  /** Since when the peer has been missing our changes without catching up. */
+  behindSince: number | null;
+  lastVector: string;
+  probedAt: number | null;
+  /** Large sends under way; a peer is expected to be behind during one. */
+  sending: number;
+};
+
 export async function createPeerSync(
   YLib: YModule,
   doc: Y.Doc,
@@ -377,7 +401,10 @@ export async function createPeerSync(
 
       const leaveRtc = () => {
         roomCleanups.splice(0).reverse().forEach((cleanup) => cleanup());
+        links.clear();
+        closeLink = null;
         if (rtcPeers.size > 0) {
+          rtcPeers.forEach((peerId) => onPresenceGone?.(`rtc:${peerId}`));
           rtcPeers.clear();
           emitPeers();
         }
@@ -388,6 +415,85 @@ export async function createPeerSync(
       let nextTransferId = 1;
 
       let lastGapRequestAt = 0;
+      const links = new Map<string, LinkHealth>();
+      /** Links dropped here and not back yet, with when they were dropped. */
+      const relinking = new Map<string, number>();
+      let closeLink: ((peerId: string) => void) | null = null;
+
+      const heardFrom = (peerId: string) => {
+        const link = links.get(peerId);
+        if (!link) return;
+        link.heardAt = Date.now();
+        link.probedAt = null;
+      };
+
+      /** Compare what a peer says it has with what we have. */
+      const notePeerVector = (peerId: string, vector: Uint8Array) => {
+        const link = links.get(peerId);
+        if (!link) return;
+        const theirs = YLib.decodeStateVector(vector);
+        let behind = false;
+        YLib.decodeStateVector(YLib.encodeStateVector(doc)).forEach((clock, client) => {
+          if ((theirs.get(client) ?? 0) < clock) behind = true;
+        });
+        const text = vector.join();
+        if (!behind) link.behindSince = null;
+        else if (link.behindSince === null || link.lastVector !== text) link.behindSince = Date.now();
+        link.lastVector = text;
+      };
+
+      const probe = () => {
+        const vector = YLib.encodeStateVector(doc);
+        links.forEach((link, peerId) => {
+          link.heardAt = Date.now();
+          link.behindSince = null;
+          link.probedAt = Date.now();
+          // Always answered, by older versions of the board too.
+          sendRtc?.(frame(MESSAGE_STATE_VECTOR, vector), peerId);
+        });
+      };
+
+      const dropLink = (peerId: string, reason: string) => {
+        log("link is dead, making it again:", peerId.slice(0, 6), reason);
+        relinking.set(peerId, Date.now());
+        links.delete(peerId);
+        rtcPeers.delete(peerId);
+        onPresenceGone?.(`rtc:${peerId}`);
+        emitPeers();
+        closeLink?.(peerId);
+      };
+
+      let lastCheckAt = Date.now();
+      const linkCheck = window.setInterval(() => {
+        const now = Date.now();
+        const slept = now - lastCheckAt > CHECK_MS * 4;
+        lastCheckAt = now;
+        if (slept) {
+          // This device was asleep, so silence says nothing about the others.
+          probe();
+          return;
+        }
+        [...links].forEach(([peerId, link]) => {
+          if (link.probedAt !== null && now - link.probedAt > PROBE_MS) dropLink(peerId, "no answer after waking");
+          else if (now - link.heardAt > SILENT_MS) dropLink(peerId, "silent");
+          else if (link.behindSince !== null && link.sending === 0 && now - link.behindSince > BEHIND_MS) {
+            dropLink(peerId, "not receiving our changes");
+          }
+        });
+        // Not back by itself and nobody else here: join the room afresh, as a
+        // page refresh would. While others are connected they pass changes on,
+        // so their links are left alone.
+        let stuck = false;
+        relinking.forEach((droppedAt) => {
+          if (now - droppedAt > RELINK_MS) stuck = true;
+        });
+        if (stuck) {
+          relinking.clear();
+          if (rtcPeers.size === 0 && document.visibilityState === "visible" && now - lastJoinAt > RELINK_MS) joinRtc();
+        }
+      }, CHECK_MS);
+      cleanups.push(() => window.clearInterval(linkCheck));
+
       // Cheap anti-entropy: compare state vectors now and then, so any
       // update lost in transit is filled in even if nothing else changes.
       const antiEntropy = window.setInterval(() => {
@@ -421,6 +527,13 @@ export async function createPeerSync(
           },
           roomCode,
         );
+        closeLink = (peerId) => {
+          try {
+            room.getPeers()[peerId]?.connection?.close();
+          } catch {
+            // Already gone; joining again covers the rest.
+          }
+        };
         const channel = room.makeAction<Uint8Array>("yjs");
         const fileRequests = room.makeAction<FileRequest>("file-req");
         const fileParts = room.makeAction<Uint8Array>("file");
@@ -450,6 +563,8 @@ export async function createPeerSync(
               ? request.missing.filter((index) => Number.isInteger(index) && index >= 0 && index < total)
               : Array.from({ length: total }, (_, index) => index);
             log("sending file", request.fileId, indices.length, "of", total, "parts to", peerId);
+            const link = links.get(peerId);
+            if (link) link.sending += 1;
             void (async () => {
               for (const index of indices) {
                 if (destroyed || uploads.get(key) !== token || !rtcPeers.has(peerId)) return;
@@ -467,11 +582,16 @@ export async function createPeerSync(
               }
               log("finished sending", indices.length, "pieces");
               if (uploads.get(key) === token) uploads.delete(key);
-            })();
+            })().finally(() => {
+              if (!link) return;
+              link.sending -= 1;
+              link.behindSince = null;
+            });
           }),
         );
         roomCleanups.push(
-          fileParts.onMessage((data) => {
+          fileParts.onMessage((data, { peerId }) => {
+            heardFrom(peerId);
             const bytes = toBytes(data);
             if (!bytes) {
               log("file piece in unexpected format:", Object.prototype.toString.call(data));
@@ -486,6 +606,7 @@ export async function createPeerSync(
         };
         roomCleanups.push(
           presenceChannel.onMessage((presence, { peerId }) => {
+            heardFrom(peerId);
             onPresence?.(presence, `rtc:${peerId}`);
           }),
         );
@@ -500,6 +621,8 @@ export async function createPeerSync(
           const transferId = nextTransferId++;
           const total = Math.ceil(message.length / PART_BYTES);
           log("sending in parts", message.length, "bytes", total, "parts");
+          const busy = [...links].filter(([peerId]) => !target || peerId === target).map(([, link]) => link);
+          busy.forEach((link) => (link.sending += 1));
           void (async () => {
             for (let index = 0; index < total; index += 1) {
               if (destroyed) return;
@@ -514,12 +637,18 @@ export async function createPeerSync(
               // One at a time, so a slow link is never asked to buffer the whole file.
               await sendRaw(part, target);
             }
-          })();
+          })().finally(() =>
+            busy.forEach((link) => {
+              link.sending -= 1;
+              link.behindSince = null;
+            }),
+          );
         };
 
         const handleFrame = (bytes: Uint8Array, peerId: string) => {
           const payload = bytes.subarray(1);
           if (bytes[0] === MESSAGE_STATE_VECTOR) {
+            notePeerVector(peerId, payload);
             sendRtc?.(frame(MESSAGE_UPDATE, YLib.encodeStateAsUpdate(doc, payload)), peerId);
           } else if (bytes[0] === MESSAGE_UPDATE) {
             YLib.applyUpdate(doc, payload, new RtcOrigin(peerId));
@@ -571,6 +700,8 @@ export async function createPeerSync(
           room.onPeerJoin(({ peerId }) => {
             log("peer joined", peerId);
             rtcPeers.add(peerId);
+            relinking.delete(peerId);
+            links.set(peerId, { heardAt: Date.now(), behindSince: null, lastVector: "", probedAt: null, sending: 0 });
             emitPeers();
             sendRtc?.(frame(MESSAGE_STATE_VECTOR, YLib.encodeStateVector(doc)), peerId);
             wantedFiles.forEach((_, fileId) => askForFile(fileId, peerId));
@@ -580,6 +711,7 @@ export async function createPeerSync(
           room.onPeerLeave(({ peerId }) => {
             log("peer left", peerId);
             rtcPeers.delete(peerId);
+            links.delete(peerId);
             incoming.forEach((_, key) => {
               if (key.startsWith(`${peerId}:`)) incoming.delete(key);
             });
@@ -590,6 +722,7 @@ export async function createPeerSync(
         );
         roomCleanups.push(
           channel.onMessage((data, { peerId }) => {
+            heardFrom(peerId);
             const bytes = toBytes(data);
             if (!bytes || bytes.length === 0) {
               log("sync message in unexpected format:", Object.prototype.toString.call(data));
@@ -644,8 +777,20 @@ export async function createPeerSync(
         if (Date.now() - lastJoinAt < minimumGapMs) return;
         joinRtc();
       };
-      const handleVisibility = () => rejoinIfAlone(3000);
-      const handleOnline = () => rejoinIfAlone(0);
+      // Back in view or back online: check every link still answers.
+      let hiddenAt = 0;
+      const handleVisibility = () => {
+        if (document.visibilityState !== "visible") {
+          hiddenAt = Date.now();
+          return;
+        }
+        if (Date.now() - hiddenAt > 5000) probe();
+        rejoinIfAlone(3000);
+      };
+      const handleOnline = () => {
+        probe();
+        rejoinIfAlone(0);
+      };
       document.addEventListener("visibilitychange", handleVisibility);
       window.addEventListener("online", handleOnline);
       const watchdog = window.setInterval(() => rejoinIfAlone(20000), 5000);

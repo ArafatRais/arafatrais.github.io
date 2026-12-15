@@ -177,3 +177,40 @@ export function createStudentCode(name: string) {
   ).join("");
   return `${prefix}${random}`;
 }
+
+/** Asks the browser to keep these boards when the disk runs low. */
+export async function keepStorage() {
+  try {
+    if (await navigator.storage?.persisted?.()) return true;
+    return (await navigator.storage?.persist?.()) ?? false;
+  } catch {
+    return false;
+  }
+}
+
+// A note outside the database that a room's board was saved, so a database
+// the browser has cleared can be told apart from a room that is new.
+const SAVED_KEY = "arafatrais-tutoring-saved-rooms";
+
+function savedRooms(): string[] {
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(SAVED_KEY) ?? "[]") as unknown;
+    return Array.isArray(parsed) ? parsed.filter((room) => typeof room === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+export function wasSaved(room: string) {
+  return savedRooms().includes(room);
+}
+
+export function markSaved(room: string) {
+  const rooms = savedRooms();
+  if (rooms.includes(room)) return;
+  try {
+    window.localStorage.setItem(SAVED_KEY, JSON.stringify([...rooms, room].slice(-200)));
+  } catch {
+    // Best effort.
+  }
+}

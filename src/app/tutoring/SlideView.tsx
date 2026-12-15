@@ -7,7 +7,7 @@
  * Everything is sized in container units of the slide's width (cqw), so a
  * slide looks the same at any size, from a thumbnail to a zoomed-in board.
  */
-import { useState, type CSSProperties, type ReactNode } from "react";
+import { memo, useState, type CSSProperties, type ReactNode } from "react";
 import {
   EMU_PER_PT,
   paintCss,
@@ -57,7 +57,7 @@ export function slideClicks(slide: SlideModel) {
   return Math.max(0, slide.steps.length - 1);
 }
 
-export function SlideView({
+export const SlideView = memo(function SlideView({
   deck,
   slide,
   step,
@@ -111,7 +111,7 @@ export function SlideView({
       {slide.elements.map((element) => renderElement(element, { x: 0, y: 0 }, context))}
     </div>
   );
-}
+});
 
 type RenderContext = {
   units: Units;

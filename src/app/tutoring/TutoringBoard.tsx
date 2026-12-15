@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import qrcode from "qrcode-generator";
 import type {
   ChangeEvent,
@@ -21,8 +21,11 @@ import {
   deleteLesson,
   fileKeyFor,
   getLesson,
+  keepStorage,
   lessonIdFor,
   listLessons,
+  markSaved,
+  wasSaved,
   loadFile,
   loadStudents,
   loadWorkspace,
@@ -31,7 +34,7 @@ import {
   saveStudents,
   saveWorkspace,
 } from "./lessonStore";
-import type { LessonRecord, SavedStudent, WorkspaceData } from "./lessonStore";
+import type { LessonRecord, SavedStudent, StoredDocument, WorkspaceData } from "./lessonStore";
 import type { PeerSync, PeerTransport, Presence } from "./peerSync";
 
 type Tool = "select" | "pen" | "highlighter" | "eraser" | "laser" | "text" | "shape";
@@ -232,6 +235,8 @@ type RasterPdfPage = {
 type RenderedPdfPage = {
   page: number;
   src: string;
+  /** A small copy for the page list and while the full page loads. */
+  thumb?: string;
   width: number;
   height: number;
 };
@@ -1133,6 +1138,215 @@ function ToolButton({
   );
 }
 
+/**
+ * A value that changes many times a second (the stroke being drawn, the other
+ * person's cursor). Only the small components that read it redraw, not the
+ * whole board.
+ */
+type Signal<T> = {
+  get: () => T;
+  set: (next: T) => void;
+  subscribe: (listener: () => void) => () => void;
+};
+
+function createSignal<T>(initial: T): Signal<T> {
+  let current = initial;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => current,
+    set: (next) => {
+      if (Object.is(next, current)) return;
+      current = next;
+      listeners.forEach((listener) => listener());
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+}
+
+function useSignal<T>(signal: Signal<T>) {
+  return useSyncExternalStore(signal.subscribe, signal.get, signal.get);
+}
+
+function InkPath({ d, color, width, opacity, aspect }: { d: string; color: string; width: number; opacity: number; aspect: number }) {
+  return (
+    <path
+      d={d}
+      fill="none"
+      stroke={color}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      strokeWidth={inkStrokeWidth(width, aspect)}
+      opacity={opacity}
+    />
+  );
+}
+
+/** One finished stroke; redrawn only when it changes. */
+const InkStroke = memo(function InkStroke({ annotation, aspect }: { annotation: Annotation; aspect: number }) {
+  return getAnnotationSegments(annotation).map((segment, index) => (
+    <InkPath
+      key={index}
+      d={inkPath(segment, aspect)}
+      color={annotation.color}
+      width={annotation.width}
+      opacity={annotation.opacity}
+      aspect={aspect}
+    />
+  ));
+});
+
+const sameItems = <T,>(left: T[], right: T[]) =>
+  left === right || (left.length === right.length && left.every((item, index) => item === right[index]));
+
+const PageInk = memo(
+  function PageInk({ annotations, aspect }: { annotations: Annotation[]; aspect: number }) {
+    return annotations.map((annotation) => (
+      <InkStroke key={annotation.id} annotation={annotation} aspect={aspect} />
+    ));
+  },
+  (before, after) => before.aspect === after.aspect && sameItems(before.annotations, after.annotations),
+);
+
+type PageLayerProps = { documentId: string; page: number; aspect: number };
+
+/** Strokes the other devices are still drawing. */
+const LiveInk = memo(function LiveInk({
+  signal,
+  ownId,
+  laser,
+  documentId,
+  page,
+  aspect,
+}: PageLayerProps & { signal: Signal<Annotation[]>; ownId: string; laser: boolean }) {
+  return useSignal(signal)
+    .filter(
+      (stroke) =>
+        stroke.documentId === documentId &&
+        stroke.page === page &&
+        stroke.id !== ownId &&
+        (stroke.kind === "laser") === laser,
+    )
+    .map((stroke) =>
+      laser ? (
+        <LaserMark
+          key={stroke.id}
+          points={stroke.points}
+          aspect={aspect}
+          mode={stroke.laserMode ?? "line"}
+          fading={Boolean(stroke.laserFadeUntil)}
+        />
+      ) : (
+        <InkPath
+          key={stroke.id}
+          d={getAnnotationSegments(stroke).map((segment) => inkPath(segment, aspect)).join(" ")}
+          color={stroke.color}
+          width={stroke.width}
+          opacity={stroke.opacity}
+          aspect={aspect}
+        />
+      ),
+    );
+});
+
+type DraftInk = { page: number; segments: Point[][] };
+
+/** The stroke or shape being drawn on this device. */
+const DraftLayer = memo(function DraftLayer({
+  signal,
+  page,
+  aspect,
+  color,
+  width,
+  opacity,
+}: { signal: Signal<DraftInk | null>; page: number; aspect: number; color: string; width: number; opacity: number }) {
+  const draft = useSignal(signal);
+  if (!draft || draft.page !== page) return null;
+  return (
+    <InkPath
+      d={draft.segments.map((segment) => inkPath(segment, aspect)).join(" ")}
+      color={color}
+      width={width}
+      opacity={opacity}
+      aspect={aspect}
+    />
+  );
+});
+
+const DraftLaser = memo(function DraftLaser({ signal, page, aspect }: { signal: Signal<LaserStroke | null>; page: number; aspect: number }) {
+  const laser = useSignal(signal);
+  if (!laser || laser.page !== page) return null;
+  return <LaserMark points={laser.points} aspect={aspect} mode={laser.mode} fading={false} />;
+});
+
+const EraserCursor = memo(function EraserCursor({
+  signal,
+  page,
+  aspect,
+  size,
+}: { signal: Signal<{ page: number; point: Point } | null>; page: number; aspect: number; size: number }) {
+  const cursor = useSignal(signal);
+  if (cursor?.page !== page) return null;
+  return <ellipse className="eraser-cursor" cx={cursor.point.x} cy={cursor.point.y} rx={size * aspect} ry={size} />;
+});
+
+type RemotePresence = Record<string, Presence & { at: number }>;
+const PRESENCE_TTL_MS = 8000;
+
+const RemoteCursors = memo(function RemoteCursors({ signal, documentId, page }: { signal: Signal<RemotePresence>; documentId: string; page: number }) {
+  return Object.entries(useSignal(signal))
+    .filter(([, cursor]) => cursor.visible && cursor.documentId === documentId && cursor.page === page)
+    .map(([key, cursor]) => (
+      <div
+        key={key}
+        className={`remote-cursor remote-cursor--${cursor.role}`}
+        style={{ left: `${cursor.x * 100}%`, top: `${cursor.y * 100}%` }}
+        aria-hidden="true"
+      >
+        <svg viewBox="0 0 16 20">
+          <path d="M1 1 L1 16 L5.2 12.2 L8 18.5 L10.6 17.3 L7.9 11.2 L13.5 11.2 Z" />
+        </svg>
+        <span>{cursor.role === "tutor" ? "Tutor" : "Student"}</span>
+      </div>
+    ));
+});
+
+/** Who is here and who is typing: the part of presence the whole board shows. */
+type PresenceSummary = { student: boolean; tutor: boolean; main: boolean; second: boolean; typing: [string, Role][] };
+const NOBODY: PresenceSummary = { student: false, tutor: false, main: false, second: false, typing: [] };
+
+function summarisePresence(entries: RemotePresence): PresenceSummary {
+  const here = Object.values(entries);
+  const tutors = here.filter((presence) => presence.role === "tutor");
+  return {
+    student: here.some((presence) => presence.role === "student"),
+    tutor: tutors.length > 0,
+    main: tutors.some((presence) => (presence.device ?? "main") === "main"),
+    second: tutors.some((presence) => presence.device === "second"),
+    typing: here
+      .filter((presence) => presence.editingTextId)
+      .map((presence): [string, Role] => [presence.editingTextId as string, presence.role])
+      .sort(([left], [right]) => left.localeCompare(right)),
+  };
+}
+
+/**
+ * Positions at single precision: far finer than a pixel, and a third smaller
+ * to send.
+ */
+const compactPoints = (points: Point[]): Point[] =>
+  points.map((point) => ({ x: Math.fround(point.x), y: Math.fround(point.y) }));
+
+/** How long until a stroke in progress, this many points long, may be sent again. */
+function liveDelay(sentAt: number, size: number) {
+  return sentAt + Math.max(45, Math.min(400, size * 0.3)) - Date.now();
+}
+
+/** Pages drawn either side of the one in view; the rest are only outlines. */
+const PAGES_AROUND = 3;
+
 export default function TutoringBoard() {
   const [role, setRole] = useState<Role>("tutor");
   const [rolePreviewActive, setRolePreviewActive] = useState(false);
@@ -1140,11 +1354,11 @@ export default function TutoringBoard() {
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
   const [images, setImages] = useState<PageImage[]>([]);
   const [textBoxes, setTextBoxes] = useState<TextBox[]>([]);
-  const [history, setHistory] = useState<BoardSnapshot[]>([]);
-  const [future, setFuture] = useState<BoardSnapshot[]>([]);
+  const [historySize, setHistorySize] = useState({ undo: 0, redo: 0 });
   const [sessionCode, setSessionCode] = useState("------");
   const [notice, setNotice] = useState("");
   // A newer deploy exists than the one this page was loaded from.
+  const [storageWarning, setStorageWarning] = useState("");
   const [updateAvailable, setUpdateAvailable] = useState<string | null>(null);
   // `?debug=1`: an on-screen connection log, for devices without a console.
   const [debugLines, setDebugLines] = useState<string[]>([]);
@@ -1177,12 +1391,13 @@ export default function TutoringBoard() {
   const [pdfError, setPdfError] = useState("");
   const [pdfPagePreviews, setPdfPagePreviews] = useState<RenderedPdfPage[]>([]);
   const [boardHydrated, setBoardHydrated] = useState(false);
-  const [activeStroke, setActiveStroke] = useState<Point[] | null>(null);
-  const [activeStrokePage, setActiveStrokePage] = useState(1);
-  const [activeLaser, setActiveLaser] = useState<LaserStroke | null>(null);
-  const [eraserCursor, setEraserCursor] = useState<{ page: number; point: Point } | null>(null);
+  const [draftSignal] = useState(() => createSignal<DraftInk | null>(null));
+  const [draftLaserSignal] = useState(() => createSignal<LaserStroke | null>(null));
+  const [eraserSignal] = useState(() => createSignal<{ page: number; point: Point } | null>(null));
+  const setActiveLaser = draftLaserSignal.set;
+  const setEraserCursor = eraserSignal.set;
   const [activeStrokeId, setActiveStrokeId] = useState("");
-  const [liveStrokes, setLiveStrokes] = useState<Annotation[]>([]);
+  const [liveSignal] = useState(() => createSignal<Annotation[]>([]));
   const [detailsVisible, setDetailsVisible] = useState(true);
   const [periodicTableOpen, setPeriodicTableOpen] = useState(false);
   const [studentViewMode, setStudentViewMode] =
@@ -1232,10 +1447,8 @@ export default function TutoringBoard() {
   const [exportCloseAfterSave, setExportCloseAfterSave] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [syncGeneration, setSyncGeneration] = useState(0);
-  const [remotePresence, setRemotePresence] = useState<
-    Record<string, Presence & { at: number }>
-  >({});
-  const [presenceClock, setPresenceClock] = useState(0);
+  const [presenceSignal] = useState(() => createSignal<RemotePresence>({}));
+  const [present, setPresent] = useState<PresenceSummary>(NOBODY);
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteTarget, setInviteTarget] = useState<"student" | "device">("student");
   /** Opened from the "another tutor device" link: joins the room's board instead of restoring one. */
@@ -1259,7 +1472,6 @@ export default function TutoringBoard() {
   const [scribbleEraseEnabled, setScribbleEraseEnabled] = useState(true);
   const [smoothingEnabled, setSmoothingEnabled] = useState(true);
   const [shapeKind, setShapeKind] = useState<ShapeKind>("arrow");
-  const [activeShape, setActiveShape] = useState<{ page: number; segments: Point[][] } | null>(null);
   const [paperMeta, setPaperMeta] = useState<Record<string, PaperMeta>>({});
   const [students, setStudents] = useState<SavedStudent[]>([]);
   const [newStudentName, setNewStudentName] = useState("");
@@ -1343,10 +1555,27 @@ export default function TutoringBoard() {
   const textEditSessionRef = useRef<{
     id: string;
     originalText: string;
-    snapshot: BoardSnapshot;
     created: boolean;
   } | null>(null);
 
+  /** Saved files that would not load this time; kept in the saved board. */
+  const missingDocumentsRef = useRef<StoredDocument[]>([]);
+  /** The stored board could not be read: saving now would destroy it. */
+  const saveBlockedRef = useRef(false);
+  const savedItemsRef = useRef<{ room: string; items: number } | null>(null);
+  const unsavedSinceRef = useRef<number | null>(null);
+  const saveNowRef = useRef<() => Promise<void>>(async () => undefined);
+  const peerCountRef = useRef(0);
+  const liveQueueRef = useRef<{ stroke: Annotation | null; timer: number | null; sentAt: number }>({
+    stroke: null,
+    timer: null,
+    sentAt: 0,
+  });
+  const undoManagerRef = useRef<Y.UndoManager | null>(null);
+  const clearHistory = useCallback(() => {
+    undoManagerRef.current?.clear();
+    setHistorySize({ undo: 0, redo: 0 });
+  }, []);
   const updateAvailableRef = useRef<string | null>(null);
   useEffect(() => {
     updateAvailableRef.current = updateAvailable;
@@ -1364,10 +1593,12 @@ export default function TutoringBoard() {
       if (window.sessionStorage.getItem(key) === build) return;
       window.sessionStorage.setItem(key, build);
       reloading = true;
-      // A changed address skips the browser's cached copy of the page.
-      const url = new URL(window.location.href);
-      url.searchParams.set("v", build.slice(0, 7));
-      window.location.replace(url.toString());
+      void saveNowRef.current().finally(() => {
+        // A changed address skips the browser's cached copy of the page.
+        const url = new URL(window.location.href);
+        url.searchParams.set("v", build.slice(0, 7));
+        window.location.replace(url.toString());
+      });
     };
     // Never in the middle of a stroke or while typing.
     const busy = () => currentStrokeRef.current.length > 0 || textEditSessionRef.current !== null;
@@ -1377,7 +1608,10 @@ export default function TutoringBoard() {
       // Just opened (an old cached copy) or not being looked at: reload now.
       // A student's board comes straight back from the tutor, so they reload
       // as soon as they pause; the tutor gets the banner instead.
-      const quiet = Date.now() - loadedAt < 30_000 || document.visibilityState === "hidden";
+      // Never under a tutor with someone connected: that is a lesson.
+      const inLesson = roleRef.current === "tutor" && peerCountRef.current > 0;
+      const quiet =
+        !inLesson && (Date.now() - loadedAt < 30_000 || document.visibilityState === "hidden");
       if (quiet || roleRef.current === "student") {
         if (!busy()) {
           reload(build);
@@ -1422,7 +1656,6 @@ export default function TutoringBoard() {
     pageWidth: number;
     pageHeight: number;
     initial: TextBox;
-    snapshot: BoardSnapshot;
     moved: boolean;
   } | null>(null);
   const eraserGestureHasHistoryRef = useRef(false);
@@ -1505,10 +1738,27 @@ export default function TutoringBoard() {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
+  // Redraw the board only when who is here, or who is typing, changes.
   useEffect(() => {
-    const timer = window.setInterval(() => setPresenceClock(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
+    let shown = JSON.stringify(NOBODY);
+    const update = () => {
+      const next = summarisePresence(presenceSignal.get());
+      const text = JSON.stringify(next);
+      if (text === shown) return;
+      shown = text;
+      setPresent(next);
+    };
+    const unsubscribe = presenceSignal.subscribe(update);
+    const timer = window.setInterval(() => {
+      const entries = Object.entries(presenceSignal.get());
+      const fresh = entries.filter(([, presence]) => Date.now() - presence.at < PRESENCE_TTL_MS);
+      if (fresh.length !== entries.length) presenceSignal.set(Object.fromEntries(fresh));
+    }, 1000);
+    return () => {
+      unsubscribe();
+      window.clearInterval(timer);
+    };
+  }, [presenceSignal]);
 
   // Text boxes grow with their content. Measure the rendered height so hit
   // testing, selection outlines and PDF export cover every line. Only the
@@ -1534,7 +1784,7 @@ export default function TutoringBoard() {
     setTextBoxes(next);
     const editing = editingTextId ? byId.get(editingTextId) : undefined;
     if (editing) syncContextRef.current?.textBoxes.set(editing.id, editing);
-  }, [activeDocumentId, editingTextId, pdfPagePreviews.length, textBoxes]);
+  }, [activeDocumentId, editingTextId, pageNumber, pdfPagePreviews.length, textBoxes]);
 
   useEffect(() => {
     zoomRef.current = zoom;
@@ -1688,13 +1938,26 @@ export default function TutoringBoard() {
             : [outputScale, 0, 0, outputScale, 0, 0],
       });
       await task.promise;
-      const src = canvas.toDataURL("image/png");
+      // Files in memory rather than long text addresses, and a small copy for
+      // the page list: every thumbnail used to decode the full-size page.
+      const small = window.document.createElement("canvas");
+      small.width = 240;
+      small.height = Math.max(1, Math.round((240 * canvas.height) / canvas.width));
+      const smallContext = small.getContext("2d");
+      if (smallContext) {
+        smallContext.imageSmoothingQuality = "high";
+        smallContext.drawImage(canvas, 0, 0, small.width, small.height);
+      }
+      const thumb = small.toDataURL("image/jpeg", 0.8);
+      const file = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+      const src = file ? URL.createObjectURL(file) : canvas.toDataURL("image/png");
       canvas.width = 0;
       canvas.height = 0;
       if (version !== pagesRenderVersionRef.current) return;
       previews.push({
         page: pageNumber,
         src,
+        thumb,
         width: viewport.width,
         height: viewport.height,
       });
@@ -1797,8 +2060,7 @@ export default function TutoringBoard() {
         setPageCount(document.numPages);
         setPageNumber(initialPage);
         setSelectedIds([]);
-        setHistory([]);
-        setFuture([]);
+        clearHistory();
         void renderPdfPage(document, initialPage);
         void renderPdfPages(document, documentId);
         setAwaitingPdf(false);
@@ -1821,7 +2083,7 @@ export default function TutoringBoard() {
         setPdfLoading(false);
       }
     },
-    [publishPdf, registerOpenDocument, renderPdfPage, renderPdfPages],
+    [clearHistory, publishPdf, registerOpenDocument, renderPdfPage, renderPdfPages],
   );
 
   /** Put an already-read deck on the board at `page`, with `step` clicks played. */
@@ -1851,9 +2113,8 @@ export default function TutoringBoard() {
     zoomRef.current = 1;
     setZoom(1);
     setSelectedIds([]);
-    setHistory([]);
-    setFuture([]);
-  }, []);
+    clearHistory();
+  }, [clearHistory]);
 
   const loadSlidesFile = useCallback(
     async (file: File, shareWithPeer: boolean, documentIdHint?: string) => {
@@ -1972,8 +2233,7 @@ export default function TutoringBoard() {
     setPageNumber(1);
     setPaperSize(DEFAULT_PAPER);
     setSelectedIds([]);
-    setHistory([]);
-    setFuture([]);
+    clearHistory();
     pendingPdfRef.current = null;
     pendingPdfIdRef.current = null;
     pendingBlankDocumentRef.current = blankDocument.id;
@@ -2026,8 +2286,7 @@ export default function TutoringBoard() {
       setPaperSize({ width: cachedPages[0].width, height: cachedPages[0].height });
       setPageNumber(startPage);
       setSelectedIds([]);
-      setHistory([]);
-      setFuture([]);
+      clearHistory();
       context?.doc.transact(() => {
         context.session.set("documentId", document.id);
         context.session.set("documentKind", "pdf");
@@ -2062,8 +2321,7 @@ export default function TutoringBoard() {
       setPageNumber(1);
       setPaperSize(DEFAULT_PAPER);
       setSelectedIds([]);
-      setHistory([]);
-      setFuture([]);
+      clearHistory();
       context?.doc.transact(() => {
         context.session.set("documentId", document.id);
         context.session.set("documentKind", document.kind);
@@ -2089,49 +2347,44 @@ export default function TutoringBoard() {
     [],
   );
 
-  const pushHistory = useCallback(
-    (snapshot?: BoardSnapshot) => {
-      const entry = snapshot ?? takeSnapshot();
-      setHistory((items) => [...items.slice(-99), entry]);
-      setFuture([]);
-    },
-    [takeSnapshot],
-  );
+  /** Starts a new undo step: everything changed here until the next one belongs to it. */
+  const pushHistory = useCallback(() => undoManagerRef.current?.stopCapturing(), []);
 
+  /**
+   * Shares an edit that turned `base` into the next content. Only what this
+   * edit changed is written: rewriting the rest resent the whole board each
+   * time, and deleted ink the other person had added in the meantime.
+   */
   const replaceSharedContent = useCallback(
     (
+      base: BoardSnapshot,
       nextAnnotations: Annotation[],
       nextImages: PageImage[],
-      nextTextBoxes = textBoxesRef.current,
+      nextTextBoxes: TextBox[] = base.textBoxes,
     ) => {
-    const context = syncContextRef.current;
-    if (!context) return;
-
-    context.doc.transact(() => {
-      const annotationIds = new Set(
-        nextAnnotations.map((annotation) => annotation.id),
-      );
-      Array.from(context.annotations.keys()).forEach((id) => {
-        if (!annotationIds.has(id)) context.annotations.delete(id);
+      const context = syncContextRef.current;
+      if (!context) return;
+      const apply = <T extends { id: string }>(shared: Y.Map<unknown>, before: T[], after: T[]) => {
+        if (before === after) return;
+        const old = new Map(before.map((item) => [item.id, item]));
+        const kept = new Set<string>();
+        after.forEach((item) => {
+          kept.add(item.id);
+          const previous = old.get(item.id);
+          if (previous === item || shared.get(item.id) === item) return;
+          // Deleted by the other person meanwhile: leave it deleted.
+          if (previous && !shared.has(item.id)) return;
+          shared.set(item.id, item);
+        });
+        before.forEach((item) => {
+          if (!kept.has(item.id) && shared.has(item.id)) shared.delete(item.id);
+        });
+      };
+      context.doc.transact(() => {
+        apply(context.annotations, base.annotations, nextAnnotations);
+        apply(context.images, base.images, nextImages);
+        apply(context.textBoxes, base.textBoxes, nextTextBoxes);
       });
-      nextAnnotations.forEach((annotation) => {
-        context.annotations.set(annotation.id, annotation);
-      });
-      const imageIds = new Set(nextImages.map((image) => image.id));
-      Array.from(context.images.keys()).forEach((id) => {
-        if (!imageIds.has(id)) context.images.delete(id);
-      });
-      nextImages.forEach((image) => {
-        context.images.set(image.id, image);
-      });
-      const textBoxIds = new Set(nextTextBoxes.map((textBox) => textBox.id));
-      Array.from(context.textBoxes.keys()).forEach((id) => {
-        if (!textBoxIds.has(id)) context.textBoxes.delete(id);
-      });
-      nextTextBoxes.forEach((textBox) => {
-        context.textBoxes.set(textBox.id, textBox);
-      });
-    });
     },
     [],
   );
@@ -2148,6 +2401,19 @@ export default function TutoringBoard() {
     ]);
 
   const collectWorkspace = async (): Promise<WorkspaceData> => {
+    // Read the whole board before waiting on anything: the room can change
+    // while files are being stored.
+    const board = {
+      activeDocumentId: activeDocumentIdRef.current,
+      annotations: annotationsRef.current,
+      images: imagesRef.current,
+      textBoxes: textBoxesRef.current,
+      paper: paperMetaRef.current,
+    };
+    const openIds = new Set(openDocumentsRef.current.map((document) => document.id));
+    const missing = missingDocumentsRef.current.filter(
+      (document) => !openIds.has(document.id) && !closedDocumentIdsRef.current.has(document.id),
+    );
     const documents = await Promise.all(
       openDocumentsRef.current.map(async (document) => {
         if ((document.kind !== "pdf" && document.kind !== "slides") || !document.file) {
@@ -2161,24 +2427,41 @@ export default function TutoringBoard() {
         return { id: document.id, kind: document.kind, name: document.name, fileKey };
       }),
     );
-    return {
-      documents,
-      activeDocumentId: activeDocumentIdRef.current,
-      annotations: annotationsRef.current,
-      images: imagesRef.current,
-      textBoxes: textBoxesRef.current,
-      paper: paperMetaRef.current,
-    };
+    // A file that would not load is kept in the list, so saving again never
+    // drops it for good.
+    return { ...board, documents: [...documents, ...missing] };
   };
 
   const persistWorkspace = async (room: string, saveLessonEntry: boolean) => {
-    if (room === "------") return;
+    // Never save over a stored board that could not be read.
+    if (room === "------" || saveBlockedRef.current) return;
     try {
       const data = await collectWorkspace();
       const now = Date.now();
-      await saveWorkspace({ ...data, room, updatedAt: now });
-      const hasWork =
-        data.annotations.length > 0 || data.images.length > 0 || data.textBoxes.length > 0;
+      const items = data.annotations.length + data.images.length + data.textBoxes.length;
+      // The main device's board is the record; a second one keeps the lesson
+      // copy below, so the work is on two devices.
+      if (!secondDeviceRef.current) {
+        const previous = savedItemsRef.current;
+        if (previous?.room === room && previous.items >= 10 && items < previous.items / 2) {
+          // Much of the board just went: keep the fuller copy in Lessons.
+          const fuller = await loadWorkspace(room).catch(() => undefined);
+          if (fuller) {
+            const name = loadStudents().find((candidate) => candidate.code === room)?.name ?? "Quick session";
+            await saveLesson({
+              ...fuller,
+              id: `${room}:backup:${now}`,
+              studentName: name,
+              title: `${name} · backup before a large delete`,
+              startedAt: fuller.updatedAt,
+            });
+          }
+        }
+        await saveWorkspace({ ...data, room, updatedAt: now });
+        savedItemsRef.current = { room, items };
+        if (items > 0) markSaved(room);
+      }
+      const hasWork = items > 0;
       if (!saveLessonEntry || !hasWork) return;
       const id = lessonIdFor(room);
       const existing = await getLesson(id);
@@ -2204,10 +2487,14 @@ export default function TutoringBoard() {
 
   const applyWorkspace = async (data: WorkspaceData, publish: boolean) => {
     const documents: OpenDocument[] = [];
+    const missing: StoredDocument[] = [];
     for (const stored of data.documents) {
       if (stored.kind === "pdf" || stored.kind === "slides") {
         const blob = stored.fileKey ? await loadFile(stored.fileKey).catch(() => undefined) : undefined;
-        if (!blob) continue;
+        if (!blob) {
+          missing.push(stored);
+          continue;
+        }
         if (stored.fileKey) savedFilesRef.current.add(stored.fileKey);
         documents.push({
           id: stored.id,
@@ -2219,6 +2506,10 @@ export default function TutoringBoard() {
       } else {
         documents.push({ id: stored.id, kind: stored.kind, name: stored.name, pageCount: 1 });
       }
+    }
+    missingDocumentsRef.current = missing;
+    if (missing.length > 0) {
+      setNotice(`Could not load ${missing.map((document) => document.name).join(", ")}. Press Refresh to try again, or open the file again.`);
     }
     if (documents.length === 0) {
       documents.push({ id: createDocumentId(), kind: "blank", name: "Untitled notes", pageCount: 1 });
@@ -2238,15 +2529,25 @@ export default function TutoringBoard() {
     setPaperMeta(paperMetaRef.current);
     setSelectedIds([]);
     setEditingTextId(null);
-    setHistory([]);
-    setFuture([]);
+    clearHistory();
     if (publish) {
-      replaceSharedContent(nextAnnotations, nextImages, nextTextBoxes);
       const context = syncContextRef.current;
+      // Everything in the room gives way to the reopened lesson.
+      replaceSharedContent(
+        {
+          annotations: Array.from(context?.annotations.values() ?? []) as Annotation[],
+          images: Array.from(context?.images.values() ?? []) as PageImage[],
+          textBoxes: Array.from(context?.textBoxes.values() ?? []) as TextBox[],
+        },
+        nextAnnotations,
+        nextImages,
+        nextTextBoxes,
+      );
       context?.doc.transact(() => {
         Array.from(context.paper.keys()).forEach((key) => context.paper.delete(key));
         Object.entries(paperMetaRef.current).forEach(([id, meta]) => context.paper.set(id, meta));
       });
+      clearHistory();
     }
     const active =
       documents.find((document) => document.id === data.activeDocumentId) ?? documents[0];
@@ -2282,10 +2583,34 @@ export default function TutoringBoard() {
       const pendingLesson =
         pendingLessonRef.current?.room === sessionCode ? pendingLessonRef.current : null;
       pendingLessonRef.current = null;
-      let record: WorkspaceData | undefined =
-        pendingLesson ?? (await loadWorkspace(sessionCode).catch(() => undefined));
-      if (!record) record = await migrateLegacyBoard();
+      saveBlockedRef.current = false;
+      savedItemsRef.current = null;
+      missingDocumentsRef.current = [];
+      let record: WorkspaceData | undefined = pendingLesson ?? undefined;
+      if (!record) {
+        try {
+          record = await loadWorkspace(sessionCode);
+        } catch {
+          // The saved board is there but would not open: leave it untouched.
+          if (cancelled) return;
+          saveBlockedRef.current = true;
+          setStorageWarning("Your saved board could not be read, so nothing is being saved over it. Press Refresh to try again.");
+        }
+      }
       if (cancelled) return;
+      if (!record && !saveBlockedRef.current) {
+        if (wasSaved(sessionCode)) {
+          setStorageWarning("This browser has cleared its saved copy of this board, usually because the disk is nearly full. Free up space, and export a PDF after each lesson.");
+        }
+        record = await migrateLegacyBoard();
+      }
+      if (cancelled) return;
+      if (record) {
+        savedItemsRef.current = {
+          room: sessionCode,
+          items: record.annotations.length + record.images.length + record.textBoxes.length,
+        };
+      }
       if (record) await applyWorkspaceRef.current?.(record, false);
       if (!cancelled) setBoardHydrated(true);
     }, 0);
@@ -2297,23 +2622,52 @@ export default function TutoringBoard() {
 
   // Save the board a moment after each change.
   useEffect(() => {
-    if (!boardHydrated || role !== "tutor" || sessionCode === "------" || secondDeviceRef.current) return;
-    const timer = window.setTimeout(() => {
+    if (!boardHydrated || role !== "tutor" || sessionCode === "------") return;
+    const now = Date.now();
+    if (unsavedSinceRef.current === null) unsavedSinceRef.current = now;
+    // Copying the board takes a moment, so wait for a pause in the writing,
+    // but never longer than ten seconds.
+    const quiet = secondDeviceRef.current ? 6000 : 2000;
+    const save = () => {
+      if (currentStrokeRef.current.length > 0) {
+        timer = window.setTimeout(save, 400);
+        return;
+      }
+      unsavedSinceRef.current = null;
       const signature = workspaceSignature();
       if (hydratedSignatureRef.current === null) hydratedSignatureRef.current = signature;
       void persistWorkspace(sessionCode, signature !== hydratedSignatureRef.current);
-    }, 1200);
+    };
+    let timer = window.setTimeout(save, Math.max(0, Math.min(quiet, unsavedSinceRef.current + 10_000 - now)));
     return () => window.clearTimeout(timer);
     // workspaceSignature and persistWorkspace read refs; these are the triggers.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [annotations, boardHydrated, images, openDocuments, activeDocumentId, paperMeta, role, sessionCode, textBoxes]);
 
-  // Save, then load a fresh copy of the page: a changed address skips the
-  // browser's cached page, and the board comes back from storage and peers.
+  // Refresh saves, then loads a fresh copy of the page: a changed address skips
+  // the browser's cached page, and the board comes back from storage and peers.
+  const saveNow = async () => {
+    if (role !== "tutor" || !boardHydrated) return;
+    const signature = workspaceSignature();
+    if (hydratedSignatureRef.current === null) hydratedSignatureRef.current = signature;
+    await persistWorkspace(sessionCode, signature !== hydratedSignatureRef.current);
+  };
+  useEffect(() => {
+    saveNowRef.current = saveNow;
+  });
+  // Ask the browser not to clear the saved boards when the disk fills up,
+  // and save straight away when the board is put in the background.
+  useEffect(() => {
+    if (role !== "tutor") return;
+    void keepStorage();
+    const onHidden = () => {
+      if (document.visibilityState === "hidden") void saveNowRef.current();
+    };
+    document.addEventListener("visibilitychange", onHidden);
+    return () => document.removeEventListener("visibilitychange", onHidden);
+  }, [role]);
   const hardRefresh = async () => {
-    if (role === "tutor" && !secondDeviceRef.current && boardHydrated) {
-      await persistWorkspace(sessionCode, workspaceSignature() !== hydratedSignatureRef.current);
-    }
+    await saveNow();
     const url = new URL(window.location.href);
     url.searchParams.set("v", Date.now().toString(36));
     window.location.replace(url.toString());
@@ -2441,7 +2795,7 @@ export default function TutoringBoard() {
         textBoxesRef.current.forEach((textBox) =>
           context.textBoxes.set(textBox.id, textBox),
         );
-      });
+      }, "restore");
     }
     if (context.paper.size === 0) {
       context.doc.transact(() => {
@@ -2459,10 +2813,20 @@ export default function TutoringBoard() {
     if (role !== "tutor") return;
     const context = syncContextRef.current;
     if (!context) return;
+    // The saved tabs are still loading: do not share a placeholder list.
+    if (!boardHydrated) return;
     // A second device waits to learn the room's tabs before writing any.
     if (secondDeviceRef.current && remoteTabIdsRef.current === null) return;
     const local = openDocuments.map(({ id, kind, name }) => ({ id, kind, name }));
     local.forEach((tab) => closedDocumentIdsRef.current.delete(tab.id));
+    // A closed tab that has been opened again counts as open.
+    const closedShared = context.session.get("closedDocuments");
+    if (Array.isArray(closedShared) && closedShared.some((id) => local.some((tab) => tab.id === id))) {
+      context.session.set(
+        "closedDocuments",
+        closedShared.filter((id) => !local.some((tab) => tab.id === id)),
+      );
+    }
     const shared = readSharedTabs(context.session.get("documents"));
     const list: typeof local = [];
     for (const tab of shared) {
@@ -2477,7 +2841,7 @@ export default function TutoringBoard() {
     if (JSON.stringify(context.session.get("documents")) !== JSON.stringify(list)) {
       context.session.set("documents", list);
     }
-  }, [openDocuments, role, syncGeneration]);
+  }, [boardHydrated, openDocuments, role, syncGeneration]);
 
   /** The page filling the middle of the tutor's screen, and how much of it shows. */
   const measureTutorView = useCallback((): FollowView | null => {
@@ -2956,7 +3320,7 @@ export default function TutoringBoard() {
     if (penDownRef.current || fingersOf(event.touches).length < 2) return;
     touchGestureRef.current = true;
     currentStrokeRef.current = [];
-    setActiveStroke(null);
+    draftSignal.set(null);
     if (liveStrokeIdRef.current) {
       syncContextRef.current?.liveStrokes.delete(liveStrokeIdRef.current);
       liveStrokeIdRef.current = "";
@@ -3137,18 +3501,16 @@ export default function TutoringBoard() {
           },
           onPresence: (presence, peerKey) => {
             if (cancelled) return;
-            setRemotePresence((current) => ({
-              ...current,
+            presenceSignal.set({
+              ...presenceSignal.get(),
               [peerKey]: { ...presence, at: Date.now() },
-            }));
+            });
           },
           onPresenceGone: (peerKey) => {
             if (cancelled) return;
-            setRemotePresence((current) => {
-              const next = { ...current };
-              delete next[peerKey];
-              return next;
-            });
+            const next = { ...presenceSignal.get() };
+            delete next[peerKey];
+            presenceSignal.set(next);
           },
           onFileProgress: (_fileId, progress) => {
             if (!cancelled) setIncomingProgress(progress);
@@ -3199,6 +3561,16 @@ export default function TutoringBoard() {
         };
         context = syncContext;
         syncContextRef.current = syncContext;
+        const undoManager = new YLib.UndoManager(
+          [syncContext.annotations, syncContext.images, syncContext.textBoxes],
+          // Steps are split by pushHistory, not by time.
+          { captureTimeout: Number.MAX_SAFE_INTEGER },
+        );
+        undoManagerRef.current = undoManager;
+        const countHistory = () =>
+          setHistorySize({ undo: undoManager.undoStack.length, redo: undoManager.redoStack.length });
+        undoManager.on("stack-item-added", countHistory);
+        undoManager.on("stack-item-popped", countHistory);
         sharedSeededRef.current = false;
         setConnectionStatus("pairing");
         if (roleRef.current === "tutor") syncTutorViewport();
@@ -3285,7 +3657,7 @@ export default function TutoringBoard() {
                 ),
             )
             .sort((left, right) => left.id.localeCompare(right.id));
-          setLiveStrokes(next);
+          liveSignal.set(next);
         };
 
         const readPaper = () => {
@@ -3320,6 +3692,8 @@ export default function TutoringBoard() {
           const previousRemote = remoteTabIdsRef.current;
           remoteTabIdsRef.current = remoteIds;
           const current = openDocumentsRef.current;
+          const closedShared = syncContext.session.get("closedDocuments");
+          const closedElsewhere = new Set<unknown>(Array.isArray(closedShared) ? closedShared : []);
           const next: OpenDocument[] = [];
           for (const tab of tabs) {
             if (closedDocumentIdsRef.current.has(tab.id)) continue;
@@ -3332,7 +3706,11 @@ export default function TutoringBoard() {
           for (const document of current) {
             if (remoteIds.has(document.id)) continue;
             // Closed on the other device, or (joining as a second device) this one's placeholder.
-            const removedElsewhere = previousRemote ? previousRemote.has(document.id) : secondDeviceRef.current;
+            // A tab merely missing from the list is kept: a device that has just
+            // refreshed shares its list before its saved tabs are back.
+            const removedElsewhere = previousRemote
+              ? closedElsewhere.has(document.id)
+              : secondDeviceRef.current;
             if (!removedElsewhere) next.push(document);
           }
           const unchanged =
@@ -3547,8 +3925,7 @@ export default function TutoringBoard() {
               setPageCount(sharedDocument.pageCount);
               setPdfPagePreviews(pagePreviewCacheRef.current.get(sharedDocumentId) ?? []);
               setSelectedIds([]);
-              setHistory([]);
-              setFuture([]);
+              clearHistory();
               void renderPdfPage(sharedDocument.document, 1);
               void renderPdfPages(sharedDocument.document, sharedDocumentId);
             }
@@ -3669,6 +4046,7 @@ export default function TutoringBoard() {
 
         function handlePeers(totalPeers: number, transport: PeerTransport) {
           if (cancelled) return;
+          peerCountRef.current = totalPeers;
           setPeerCount(totalPeers);
           setPeerTransport(transport);
           setConnectionStatus(totalPeers > 0 ? "connected" : "pairing");
@@ -3753,7 +4131,7 @@ export default function TutoringBoard() {
         if (syncContextRef.current === context) syncContextRef.current = null;
       }
     };
-  }, [leadsStudentView, loadDocumentFile, publishPdf, renderPdfPage, renderPdfPages, sessionCode, showSlidesDocument, syncTutorViewport]);
+  }, [clearHistory, leadsStudentView, liveSignal, loadDocumentFile, presenceSignal, publishPdf, renderPdfPage, renderPdfPages, sessionCode, showSlidesDocument, syncTutorViewport]);
 
   // The page number is the page taking up most of the visible board. Pages
   // are often taller than the screen, so this measures on every scroll
@@ -3769,7 +4147,7 @@ export default function TutoringBoard() {
     const measure = () => {
       frame = null;
       // A following student's page comes from the tutor.
-      if (followLockedRef.current) return;
+      if (followLockedRef.current || currentStrokeRef.current.length > 0) return;
       const view = stage.getBoundingClientRect();
       let best = 0;
       let bestShown = 0;
@@ -3935,6 +4313,7 @@ export default function TutoringBoard() {
   });
 
   const getSelectionBounds = (targetPage: number): SelectionBounds | null => {
+    if (selectedIds.length === 0) return null;
     const selectedAnnotations = annotations.filter(
       (annotation) =>
         annotation.documentId === activeDocumentId &&
@@ -4082,6 +4461,32 @@ export default function TutoringBoard() {
     };
   };
 
+  // The other devices get the stroke in progress about 20 times a second, and
+  // less often as it grows: each send carries the whole stroke, and sending it
+  // on every pen sample (up to 240 a second) swamped the connection.
+  const queueLive = (stroke: Annotation) => {
+    const queue = liveQueueRef.current;
+    queue.stroke = stroke;
+    if (queue.timer !== null) return;
+    const send = () => {
+      queue.timer = null;
+      const next = queue.stroke;
+      queue.stroke = null;
+      // Finished or cancelled meanwhile.
+      if (!next || next.id !== liveStrokeIdRef.current) return;
+      queue.sentAt = Date.now();
+      syncContextRef.current?.liveStrokes.set(next.id, {
+        ...next,
+        points: compactPoints(next.points),
+        ...(next.segments ? { segments: next.segments.map(compactPoints) } : {}),
+      });
+    };
+    const size = stroke.segments ? stroke.segments.reduce((sum, segment) => sum + segment.length, 0) : stroke.points.length;
+    const wait = liveDelay(queue.sentAt, size);
+    if (wait <= 0) send();
+    else queue.timer = window.setTimeout(send, wait);
+  };
+
   const updateLiveStroke = (points: Point[], strokePage = activePointerPageRef.current) => {
     const liveId = liveStrokeIdRef.current;
     if (!liveId) return;
@@ -4090,13 +4495,12 @@ export default function TutoringBoard() {
       documentId: activeDocumentId,
       page: strokePage,
       points,
-      segments: [points],
       color: inkColor,
       width: activeTool === "highlighter" ? highlighterWidth : inkWidth,
       opacity: activeTool === "highlighter" ? 0.28 : 0.92,
       author: role,
     };
-    syncContextRef.current?.liveStrokes.set(liveId, liveStroke);
+    queueLive(liveStroke);
   };
 
   const laserAnnotation = (
@@ -4121,7 +4525,7 @@ export default function TutoringBoard() {
   const updateLiveLaser = (points: Point[], laserPage = activePointerPageRef.current) => {
     const liveId = liveStrokeIdRef.current;
     if (!liveId) return;
-    syncContextRef.current?.liveStrokes.set(liveId, laserAnnotation(liveId, points, laserPage, laserMode));
+    queueLive(laserAnnotation(liveId, points, laserPage, laserMode));
   };
 
   /** Fades every held laser trail at once, then removes them. */
@@ -4217,7 +4621,7 @@ export default function TutoringBoard() {
       eraserGestureHasHistoryRef.current = true;
     }
     setAnnotations(nextAnnotations);
-    replaceSharedContent(nextAnnotations, images);
+    replaceSharedContent({ annotations, images, textBoxes }, nextAnnotations, images);
   };
 
   const setTextBoxesNow = (nextTextBoxes: TextBox[]) => {
@@ -4236,12 +4640,12 @@ export default function TutoringBoard() {
     syncContextRef.current?.textBoxes.set(textBox.id, textBox);
   };
 
-  const beginTextEditing = (textBox: TextBox, created = false, snapshot?: BoardSnapshot) => {
+  const beginTextEditing = (textBox: TextBox, created = false) => {
     if (!canEdit) return;
+    if (!created) pushHistory();
     textEditSessionRef.current = {
       id: textBox.id,
       originalText: textBox.text,
-      snapshot: snapshot ?? takeSnapshot(),
       created,
     };
     setInkColor(textBox.color);
@@ -4274,13 +4678,13 @@ export default function TutoringBoard() {
       setSelectedIds((ids) => ids.filter((id) => id !== textBoxId));
       // An empty box that was never filled in should leave no undo step.
       if (session && !session.created && session.originalText.trim()) {
-        pushHistory(session.snapshot);
+        pushHistory();
       }
       return;
     }
 
     if (session && session.id === textBoxId && session.originalText !== textBox.text) {
-      pushHistory(session.snapshot);
+      pushHistory();
     }
   };
 
@@ -4388,7 +4792,7 @@ export default function TutoringBoard() {
   const deleteTextBox = (textBoxId: string) => {
     const textBox = textBoxesRef.current.find((candidate) => candidate.id === textBoxId);
     if (!textBox) return;
-    pushHistory(textEditSessionRef.current?.snapshot);
+    pushHistory();
     textEditSessionRef.current = null;
     setEditingTextId(null);
     setTextBoxesNow(textBoxesRef.current.filter((candidate) => candidate.id !== textBoxId));
@@ -4444,9 +4848,9 @@ export default function TutoringBoard() {
       fontSize: textFontSize,
       author: role,
     };
-    const snapshot = takeSnapshot();
+    pushHistory();
     writeTextBox(textBox);
-    beginTextEditing(textBox, true, snapshot);
+    beginTextEditing(textBox, true);
   };
 
   const handleAnnotationDoubleClick = (event: ReactMouseEvent<SVGSVGElement>) => {
@@ -4490,7 +4894,6 @@ export default function TutoringBoard() {
       pageWidth: bounds.width,
       pageHeight: bounds.height,
       initial: textBox,
-      snapshot: textEditSessionRef.current?.snapshot ?? takeSnapshot(),
       moved: false,
     };
   };
@@ -4531,7 +4934,7 @@ export default function TutoringBoard() {
     event.stopPropagation();
     textDragRef.current = null;
     if (drag.moved) {
-      if (editingTextId !== drag.id) pushHistory(drag.snapshot);
+      if (editingTextId !== drag.id) pushHistory();
       if (editingTextId === drag.id) {
         window.requestAnimationFrame(() => textEditorRef.current?.focus());
       }
@@ -4693,9 +5096,8 @@ export default function TutoringBoard() {
     }
     straightStrokeRef.current = false;
     liveStrokeIdRef.current = createAnnotationId();
-    setActiveStrokePage(targetPage);
     setActiveStrokeId(liveStrokeIdRef.current);
-    setActiveStroke([point]);
+    draftSignal.set({ page: activePointerPageRef.current, segments: [[point]] });
     updateLiveStroke([point], targetPage);
   };
 
@@ -4835,10 +5237,10 @@ export default function TutoringBoard() {
       const shape = shapeRef.current;
       if (!shape) return;
       shape.segments = shapeSegments(shapeKind, shape.start, point, shape.aspect, event.shiftKey);
-      setActiveShape({ page: shape.page, segments: shape.segments });
+      draftSignal.set({ page: shape.page, segments: shape.segments });
       const liveId = liveStrokeIdRef.current;
       if (liveId) {
-        syncContextRef.current?.liveStrokes.set(liveId, {
+        queueLive({
           id: liveId,
           documentId: activeDocumentId,
           page: shape.page,
@@ -4848,7 +5250,7 @@ export default function TutoringBoard() {
           width: inkWidth,
           opacity: 0.92,
           author: role,
-        } satisfies Annotation);
+        });
       }
       return;
     }
@@ -4857,7 +5259,7 @@ export default function TutoringBoard() {
       const straight = sampleLine(currentStrokeRef.current[0], point);
       straightStrokeRef.current = true;
       currentStrokeRef.current = straight;
-      setActiveStroke(straight);
+      draftSignal.set({ page: activePointerPageRef.current, segments: [straight] });
       updateLiveStroke(straight);
       return;
     }
@@ -4883,7 +5285,7 @@ export default function TutoringBoard() {
     if (nextPoints.length === currentStrokeRef.current.length) return;
     currentStrokeRef.current = nextPoints;
     const shown = smoothedStroke(nextPoints);
-    setActiveStroke(shown);
+    draftSignal.set({ page: activePointerPageRef.current, segments: [shown] });
     updateLiveStroke(shown);
   };
 
@@ -4928,12 +5330,13 @@ export default function TutoringBoard() {
               )
             : textBox,
         );
-        pushHistory(gestureSnapshotRef.current ?? undefined);
+        pushHistory();
+        const before = gestureSnapshotRef.current ?? { annotations, images, textBoxes };
         gestureSnapshotRef.current = null;
         setAnnotations(nextAnnotations);
         setImages(nextImages);
         setTextBoxesNow(nextTextBoxes);
-        replaceSharedContent(nextAnnotations, nextImages, nextTextBoxes);
+        replaceSharedContent(before, nextAnnotations, nextImages, nextTextBoxes);
         resizeRef.current = null;
         return;
       }
@@ -5017,11 +5420,12 @@ export default function TutoringBoard() {
               )
             : textBox,
         );
-        pushHistory(gestureSnapshotRef.current ?? undefined);
+        pushHistory();
+        const before = gestureSnapshotRef.current ?? { annotations, images, textBoxes };
         setAnnotations(nextAnnotations);
         setImages(nextImages);
         setTextBoxesNow(nextTextBoxes);
-        replaceSharedContent(nextAnnotations, nextImages, nextTextBoxes);
+        replaceSharedContent(before, nextAnnotations, nextImages, nextTextBoxes);
       }
       gestureSnapshotRef.current = null;
       selectionDragRef.current = null;
@@ -5049,7 +5453,7 @@ export default function TutoringBoard() {
   const finishShape = () => {
     const shape = shapeRef.current;
     shapeRef.current = null;
-    setActiveShape(null);
+    draftSignal.set(null);
     if (liveStrokeIdRef.current) {
       syncContextRef.current?.liveStrokes.delete(liveStrokeIdRef.current);
       liveStrokeIdRef.current = "";
@@ -5156,7 +5560,7 @@ export default function TutoringBoard() {
       }
       setActiveStrokeId("");
       currentStrokeRef.current = [];
-      setActiveStroke(null);
+      draftSignal.set(null);
       return;
     }
     straightStrokeRef.current = false;
@@ -5167,7 +5571,7 @@ export default function TutoringBoard() {
     }
     if (currentStrokeRef.current.length < 2) {
       currentStrokeRef.current = [];
-      setActiveStroke(null);
+      draftSignal.set(null);
       if (liveStrokeIdRef.current) {
         syncContextRef.current?.liveStrokes.delete(liveStrokeIdRef.current);
         liveStrokeIdRef.current = "";
@@ -5176,13 +5580,12 @@ export default function TutoringBoard() {
       return;
     }
 
-    const finalPoints = smoothedStroke(currentStrokeRef.current);
+    const finalPoints = compactPoints(smoothedStroke(currentStrokeRef.current));
     const annotation: Annotation = {
       id: createAnnotationId(),
       documentId: activeDocumentId,
       page: activePointerPageRef.current,
       points: finalPoints,
-      segments: [finalPoints],
       color: inkColor,
       width: activeTool === "highlighter" ? highlighterWidth : inkWidth,
       opacity: activeTool === "highlighter" ? 0.28 : 0.92,
@@ -5201,33 +5604,16 @@ export default function TutoringBoard() {
     activeLaserRef.current = null;
     setActiveLaser(null);
     currentStrokeRef.current = [];
-    setActiveStroke(null);
+    draftSignal.set(null);
   };
 
+  // Undo covers only what this person did here, never the other person's ink.
   const undo = () => {
-    if (!canEdit) return;
-    const previous = history.at(-1);
-    if (!previous) return;
-    const current = { annotations, images, textBoxes };
-    setFuture((items) => [...items, current]);
-    setAnnotations(previous.annotations);
-    setImages(previous.images);
-    setTextBoxesNow(previous.textBoxes);
-    setHistory((items) => items.slice(0, -1));
-    replaceSharedContent(previous.annotations, previous.images, previous.textBoxes);
+    if (canEdit) undoManagerRef.current?.undo();
   };
 
   const redo = () => {
-    if (!canEdit) return;
-    const next = future.at(-1);
-    if (!next) return;
-    const current = { annotations, images, textBoxes };
-    setHistory((items) => [...items, current]);
-    setAnnotations(next.annotations);
-    setImages(next.images);
-    setTextBoxesNow(next.textBoxes);
-    setFuture((items) => items.slice(0, -1));
-    replaceSharedContent(next.annotations, next.images, next.textBoxes);
+    if (canEdit) undoManagerRef.current?.redo();
   };
 
   const clearPage = () => {
@@ -5258,7 +5644,7 @@ export default function TutoringBoard() {
     setAnnotations(nextAnnotations);
     setImages(nextImages);
     setTextBoxesNow(nextTextBoxes);
-    replaceSharedContent(nextAnnotations, nextImages, nextTextBoxes);
+    replaceSharedContent({ annotations, images, textBoxes }, nextAnnotations, nextImages, nextTextBoxes);
     setNotice(`Ink, images, and text cleared from page ${pageNumber}.`);
   };
 
@@ -5274,7 +5660,7 @@ export default function TutoringBoard() {
     setImages(nextImages);
     setTextBoxesNow(nextTextBoxes);
     setSelectedIds([]);
-    replaceSharedContent(nextAnnotations, nextImages, nextTextBoxes);
+    replaceSharedContent({ annotations, images, textBoxes }, nextAnnotations, nextImages, nextTextBoxes);
     setNotice("Selected content deleted.");
   }, [annotations, canEdit, images, pushHistory, replaceSharedContent, selectedIds, textBoxes]);
 
@@ -5683,15 +6069,16 @@ export default function TutoringBoard() {
             canvas.width,
             canvas.height,
           );
-          if (targetDocumentId === activeDocumentId && currentPage === activePointerPageRef.current && activeStroke?.length) {
+          if (targetDocumentId === activeDocumentId && currentPage === activePointerPageRef.current && draftSignal.get()?.segments.length) {
+            const draft = draftSignal.get()?.segments ?? [];
             drawAnnotations(
               context,
               [{
                 id: "active-export-stroke",
                 documentId: targetDocumentId,
                 page: currentPage,
-                points: activeStroke,
-                segments: [activeStroke],
+                points: draft[0],
+                segments: draft,
                 color: inkColor,
                 width: activeTool === "highlighter" ? highlighterWidth : inkWidth,
                 opacity: activeTool === "highlighter" ? 0.28 : 0.92,
@@ -5787,6 +6174,11 @@ export default function TutoringBoard() {
     );
     if (!closingDocument) return;
     closedDocumentIdsRef.current.add(documentId);
+    {
+      const session = syncContextRef.current?.session;
+      const closed = session?.get("closedDocuments");
+      session?.set("closedDocuments", [...(Array.isArray(closed) ? closed.slice(-40) : []), documentId]);
+    }
 
     const nextDocuments = openDocumentsRef.current.filter(
       (document) => document.id !== documentId,
@@ -5809,8 +6201,7 @@ export default function TutoringBoard() {
     setAnnotations(nextAnnotations);
     setImages(nextImages);
     setTextBoxesNow(nextTextBoxes);
-    setHistory([]);
-    setFuture([]);
+    clearHistory();
     const isClosingActivePdf =
       (closingDocument.kind === "pdf" || closingDocument.kind === "slides") &&
       activeDocumentIdRef.current === closingDocument.id;
@@ -5827,7 +6218,8 @@ export default function TutoringBoard() {
     if (activeDocumentId === documentId) {
       activateDocument(nextDocuments[0].id);
     }
-    replaceSharedContent(nextAnnotations, nextImages, nextTextBoxes);
+    replaceSharedContent({ annotations, images, textBoxes }, nextAnnotations, nextImages, nextTextBoxes);
+    clearHistory();
     setCloseDocumentId(null);
     setNotice(`${closingDocument.name} and its annotations were closed permanently.`);
   };
@@ -5878,14 +6270,20 @@ export default function TutoringBoard() {
     thumbnailsVisible &&
     (documentKind === "pdf" || (documentKind === "slides" && Boolean(activeDeck))) &&
     pdfPagePreviews.length > 1;
-  const remoteCursors = Object.entries(remotePresence)
-    .filter(([, presence]) => presenceClock - presence.at < 8000)
-    .map(([key, presence]) => ({ key, ...presence }));
-  const remoteTyping = new Map(
-    remoteCursors
-      .filter((presence) => presence.editingTextId)
-      .map((presence) => [presence.editingTextId as string, presence.role]),
-  );
+  const remoteTyping = new Map(present.typing);
+  const pageItems = useMemo(() => {
+    const group = <T extends { documentId: string; page: number }>(items: T[]) => {
+      const pages = new Map<number, T[]>();
+      items.forEach((item) => {
+        if (item.documentId !== activeDocumentId) return;
+        const list = pages.get(item.page);
+        if (list) list.push(item);
+        else pages.set(item.page, [item]);
+      });
+      return pages;
+    };
+    return { annotations: group(annotations), images: group(images), textBoxes: group(textBoxes) };
+  }, [activeDocumentId, annotations, images, textBoxes]);
   const pageEntries: RenderedPdfPage[] =
     (documentKind === "pdf" || documentKind === "slides") && pdfPagePreviews.length > 0
       ? pdfPagePreviews
@@ -5950,17 +6348,12 @@ export default function TutoringBoard() {
             ? "Your board is open. Waiting for the tutor to connect."
             : "Room is open. Waiting for a student to join.";
   // Who is on the other end, from the presence each device sends.
-  const presentOthers = Object.values(remotePresence).filter(
-    (presence) => presenceClock - presence.at < 8000,
-  );
-  const studentHere = presentOthers.some((presence) => presence.role === "student");
+  const studentHere = present.student;
   const otherTutorDevice = secondDevice ? "main" : "second";
-  const otherTutorHere = presentOthers.some(
-    (presence) => presence.role === "tutor" && (presence.device ?? "main") === otherTutorDevice,
-  );
+  const otherTutorHere = present[otherTutorDevice];
   const connectedParties =
     role === "student"
-      ? presentOthers.some((presence) => presence.role === "tutor")
+      ? present.tutor
         ? ["Tutor"]
         : []
       : [
@@ -6512,7 +6905,7 @@ export default function TutoringBoard() {
                   type="button"
                   aria-label="Undo"
                   title="Undo (⌘Z)"
-                  disabled={!canEdit || history.length === 0}
+                  disabled={!canEdit || historySize.undo === 0}
                   onClick={undo}
                 >
                   <Icon name="undo" />
@@ -6522,7 +6915,7 @@ export default function TutoringBoard() {
                   type="button"
                   aria-label="Redo"
                   title="Redo (⇧⌘Z)"
-                  disabled={!canEdit || future.length === 0}
+                  disabled={!canEdit || historySize.redo === 0}
                   onClick={redo}
                 >
                   <Icon name="redo" />
@@ -6789,7 +7182,7 @@ export default function TutoringBoard() {
                     </span>
                   ) : (
                     // eslint-disable-next-line @next/next/no-img-element
-                    <img src={preview.src} alt="" draggable={false} />
+                    <img src={preview.thumb ?? preview.src} alt="" draggable={false} decoding="async" />
                   )}
                   <span className="mono">{preview.page}</span>
                 </button>
@@ -6868,23 +7261,33 @@ export default function TutoringBoard() {
               }
             >
               {pageEntries.map((page) => {
-                const pageAnnotations = annotations.filter(
-                  (annotation) =>
-                    annotation.documentId === activeDocumentId &&
-                    annotation.page === page.page,
-                );
-                const pageImages = images.filter(
-                  (image) =>
-                    image.documentId === activeDocumentId && image.page === page.page,
-                );
-                const pageTextBoxes = textBoxes.filter(
-                  (textBox) =>
-                    textBox.documentId === activeDocumentId && textBox.page === page.page,
-                );
-                const pageLiveStrokes = liveStrokes.filter(
-                  (stroke) =>
-                    stroke.documentId === activeDocumentId && stroke.page === page.page,
-                );
+                const pageTextBoxes = pageItems.textBoxes.get(page.page) ?? [];
+                const aspect = page.height / page.width;
+                const near =
+                  Math.abs(page.page - (isFollowing ? followPage?.page ?? pageNumber : pageNumber)) <= PAGES_AROUND ||
+                  pageTextBoxes.some((textBox) => textBox.id === editingTextId);
+                // Far from view: keep its place, draw nothing.
+                if (!near) {
+                  return (
+                    <article
+                      key={`${activeDocumentId}-${page.page}`}
+                      className={`paper-page ${isFollowing || activeDeck ? "paper-page--hidden" : ""}`}
+                      data-page={page.page}
+                      ref={(element) => {
+                        if (element) pageElementsRef.current.set(page.page, element);
+                        else pageElementsRef.current.delete(page.page);
+                      }}
+                      style={{ aspectRatio: `${page.width} / ${page.height}` }}
+                    >
+                      {page.thumb ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img className="pdf-page-image" src={page.thumb} alt="" draggable={false} decoding="async" />
+                      ) : null}
+                    </article>
+                  );
+                }
+                const pageAnnotations = pageItems.annotations.get(page.page) ?? [];
+                const pageImages = pageItems.images.get(page.page) ?? [];
                 const selectionBounds =
                   page.page === pageNumber ? getSelectionBounds(page.page) : null;
 
@@ -6906,7 +7309,14 @@ export default function TutoringBoard() {
                     ) : null}
                     {documentKind === "pdf" && page.src ? (
                       // eslint-disable-next-line @next/next/no-img-element
-                      <img className="pdf-page-image" src={page.src} alt={`PDF page ${page.page}`} draggable={false} />
+                      <img
+                        className="pdf-page-image"
+                        src={page.src}
+                        alt={`PDF page ${page.page}`}
+                        draggable={false}
+                        decoding="async"
+                        style={page.thumb ? { background: `url(${page.thumb}) 0 0 / 100% 100% no-repeat` } : undefined}
+                      />
                     ) : null}
                     {documentKind === "sample" && page.page === 1 ? (
                       <div className="sample-sheet" aria-label="Sample tutoring worksheet">
@@ -7084,63 +7494,16 @@ export default function TutoringBoard() {
                       preserveAspectRatio="none"
                       aria-hidden="true"
                     >
-                      {pageAnnotations.map((annotation) =>
-                        getAnnotationSegments(annotation).map((segment, index) => (
-                          <path
-                            key={`${annotation.id}-${index}`}
-                            d={inkPath(segment, page.height / page.width)}
-                            fill="none"
-                            stroke={annotation.color}
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            strokeWidth={inkStrokeWidth(annotation.width, page.height / page.width)}
-                            opacity={annotation.opacity}
-                          />
-                        )),
-                      )}
-                      {pageLiveStrokes
-                        .filter((stroke) => stroke.id !== activeStrokeId && stroke.kind !== "laser")
-                        .map((stroke) => (
-                          <path
-                            key={`live-${stroke.id}`}
-                            d={(stroke.segments?.length ? stroke.segments : [stroke.points])
-                              .map((segment) => inkPath(segment, page.height / page.width))
-                              .join(" ")}
-                            fill="none"
-                            stroke={stroke.color}
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            strokeWidth={inkStrokeWidth(stroke.width, page.height / page.width)}
-                            opacity={stroke.opacity}
-                          />
-                        ))}
-                      {activeStroke && page.page === activeStrokePage ? (
-                        <path
-                          d={inkPath(activeStroke, page.height / page.width)}
-                          fill="none"
-                          stroke={inkColor}
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          strokeWidth={inkStrokeWidth(
-                            activeTool === "highlighter" ? highlighterWidth : inkWidth,
-                            page.height / page.width,
-                          )}
-                          opacity={activeTool === "highlighter" ? 0.28 : 0.92}
-                        />
-                      ) : null}
-                      {activeShape && page.page === activeShape.page ? (
-                        <path
-                          d={activeShape.segments
-                            .map((segment) => inkPath(segment, page.height / page.width))
-                            .join(" ")}
-                          fill="none"
-                          stroke={inkColor}
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          strokeWidth={inkStrokeWidth(inkWidth, page.height / page.width)}
-                          opacity={0.92}
-                        />
-                      ) : null}
+                      <PageInk annotations={pageAnnotations} aspect={aspect} />
+                      <LiveInk signal={liveSignal} ownId={activeStrokeId} laser={false} documentId={activeDocumentId} page={page.page} aspect={aspect} />
+                      <DraftLayer
+                        signal={draftSignal}
+                        page={page.page}
+                        aspect={aspect}
+                        color={inkColor}
+                        width={activeTool === "highlighter" ? highlighterWidth : inkWidth}
+                        opacity={activeTool === "highlighter" ? 0.28 : 0.92}
+                      />
                     </svg>
                     <svg
                       className={`annotation-layer ${visibleTool === "select" ? "annotation-layer--select" : ""} ${!canEdit ? "annotation-layer--readonly" : ""}`}
@@ -7160,10 +7523,12 @@ export default function TutoringBoard() {
                       onDoubleClick={handleAnnotationDoubleClick}
                       aria-label={`Annotation layer for page ${page.page}`}
                     >
-                      {pageAnnotations.map((annotation) => (
+                      {(selectedIds.length > 0
+                        ? pageAnnotations.filter((annotation) => selectedIds.includes(annotation.id))
+                        : []
+                      ).map((annotation) => (
                         <g key={annotation.id}>
-                          {selectedIds.includes(annotation.id)
-                            ? getAnnotationSegments(annotation).map((segment, index) => (
+                          {getAnnotationSegments(annotation).map((segment, index) => (
                                 <polyline
                                   key={`${annotation.id}-selection-${index}`}
                                   points={segment.map((point) => `${point.x},${point.y}`).join(" ")}
@@ -7174,18 +7539,11 @@ export default function TutoringBoard() {
                                   strokeWidth={annotation.width + 0.014}
                                   opacity={0.32}
                                 />
-                              ))
-                            : null}
+                              ))}
                         </g>
                       ))}
-                      {visibleTool === "eraser" && eraserCursor?.page === page.page ? (
-                        <ellipse
-                          className="eraser-cursor"
-                          cx={eraserCursor.point.x}
-                          cy={eraserCursor.point.y}
-                          rx={eraserSize * (page.height / page.width)}
-                          ry={eraserSize}
-                        />
+                      {visibleTool === "eraser" ? (
+                        <EraserCursor signal={eraserSignal} page={page.page} aspect={aspect} size={eraserSize} />
                       ) : null}
                       {lassoPoints.length >= 2 && page.page === pageNumber ? (
                         <polygon
@@ -7231,46 +7589,10 @@ export default function TutoringBoard() {
                       preserveAspectRatio="none"
                       aria-hidden="true"
                     >
-                      {pageLiveStrokes
-                        .filter((stroke) => stroke.id !== activeStrokeId && stroke.kind === "laser")
-                        .map((stroke) => (
-                          <LaserMark
-                            key={`laser-${stroke.id}`}
-                            points={stroke.points}
-                            aspect={page.height / page.width}
-                            mode={stroke.laserMode ?? "line"}
-                            fading={Boolean(stroke.laserFadeUntil)}
-                          />
-                        ))}
-                      {activeLaser && page.page === activeLaser.page ? (
-                        <LaserMark
-                          points={activeLaser.points}
-                          aspect={page.height / page.width}
-                          mode={activeLaser.mode}
-                          fading={false}
-                        />
-                      ) : null}
+                      <LiveInk signal={liveSignal} ownId={activeStrokeId} laser documentId={activeDocumentId} page={page.page} aspect={aspect} />
+                      <DraftLaser signal={draftLaserSignal} page={page.page} aspect={aspect} />
                     </svg>
-                    {remoteCursors
-                      .filter(
-                        (cursor) =>
-                          cursor.visible &&
-                          cursor.documentId === activeDocumentId &&
-                          cursor.page === page.page,
-                      )
-                      .map((cursor) => (
-                        <div
-                          key={`cursor-${cursor.key}`}
-                          className={`remote-cursor remote-cursor--${cursor.role}`}
-                          style={{ left: `${cursor.x * 100}%`, top: `${cursor.y * 100}%` }}
-                          aria-hidden="true"
-                        >
-                          <svg viewBox="0 0 16 20">
-                            <path d="M1 1 L1 16 L5.2 12.2 L8 18.5 L10.6 17.3 L7.9 11.2 L13.5 11.2 Z" />
-                          </svg>
-                          <span>{cursor.role === "tutor" ? "Tutor" : "Student"}</span>
-                        </div>
-                      ))}
+                    <RemoteCursors signal={presenceSignal} documentId={activeDocumentId} page={page.page} />
                     {selectionBounds && selectedIds.length > 0 && canEdit && visibleTool === "select" ? (
                       <div className="selection-menu">
                         <span>Selected</span>
@@ -7343,17 +7665,18 @@ export default function TutoringBoard() {
               </button>
             </form>
           ) : null}
-          {updateAvailable ? (
+          {storageWarning ? (
+            <div className="update-banner update-banner--warning" role="alert">
+              <span>{storageWarning}</span>
+              <button type="button" onClick={() => setStorageWarning("")}>OK</button>
+            </div>
+          ) : null}
+          {updateAvailable && !storageWarning ? (
             <div className="update-banner" role="status">
               <span>A newer version of the board is available.</span>
               <button
                 type="button"
-                onClick={() => {
-                  // A changed address skips the browser's cached copy of the page.
-                  const url = new URL(window.location.href);
-                  url.searchParams.set("v", updateAvailable.slice(0, 7));
-                  window.location.replace(url.toString());
-                }}
+                onClick={() => void hardRefresh()}
               >
                 Reload
               </button>

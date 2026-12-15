@@ -4241,3 +4241,12 @@ label:focus-within {
   height: 18px;
   width: 18px;
 }
+
+/* Saving problems outrank an update notice. */
+.update-banner--warning {
+  border-color: #d69a2d;
+}
+
+.update-banner--warning button {
+  background: #d69a2d;
+}
