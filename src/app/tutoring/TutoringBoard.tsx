@@ -1408,7 +1408,7 @@ export default function TutoringBoard() {
   // their working is easy to tell apart.
   const [inkChoice, setInkColor] = useState<string | null>(null);
   const inkColor = inkChoice ?? (role === "student" ? STUDENT_INK : TUTOR_INK);
-  const [inkWidth, setInkWidth] = useState(0.0045);
+  const [inkWidth, setInkWidth] = useState(0.003);
   const [highlighterWidth, setHighlighterWidth] = useState(0.018);
   const [eraserMode, setEraserMode] = useState<EraserMode>("stroke");
   const [eraserSize, setEraserSize] = useState(0.024);
@@ -6929,7 +6929,7 @@ export default function TutoringBoard() {
             <div className="board-bar__side board-bar__side--end toolbar-context" aria-label="Tool options">
               {visibleTool === "pen" ? (
                 <div className="ink-options" aria-label="Pen thickness">
-                  {[0.0025, 0.0045, 0.007].map((width) => (
+                  {[0.0015, 0.003, 0.0045].map((width) => (
                     <button
                       key={width}
                       className={`ink-width ${Math.abs(inkWidth - width) < 0.0002 ? "ink-width--active" : ""}`}
@@ -6939,7 +6939,7 @@ export default function TutoringBoard() {
                       disabled={!canEdit}
                       onClick={() => setInkWidth(width)}
                     >
-                      <span style={{ width: `${Math.max(5, width * 1000)}px`, height: `${Math.max(2, width * 600)}px` }} />
+                      <span style={{ width: `${5 + width * 1000}px`, height: `${width * 900}px` }} />
                     </button>
                   ))}
                 </div>
@@ -7117,7 +7117,7 @@ export default function TutoringBoard() {
                         <input
                           className="toolbar-slider"
                           type="range"
-                          min="0.0015"
+                          min="0.001"
                           max="0.016"
                           step="0.0005"
                           value={inkWidth}
