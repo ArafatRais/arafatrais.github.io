@@ -15,6 +15,7 @@ import type {
 import type * as Y from "yjs";
 import { createPeerSync } from "./peerSync";
 import { EMU_PER_PT, isPowerPointFile, readPowerPoint, type Deck } from "./pptx";
+import { ReferenceWindow } from "./ReferenceWindow";
 import { SlideView, slideClicks } from "./SlideView";
 import {
   createStudentCode,
@@ -1399,7 +1400,7 @@ export default function TutoringBoard() {
   const [activeStrokeId, setActiveStrokeId] = useState("");
   const [liveSignal] = useState(() => createSignal<Annotation[]>([]));
   const [detailsVisible, setDetailsVisible] = useState(true);
-  const [periodicTableOpen, setPeriodicTableOpen] = useState(false);
+  const [referenceOpen, setReferenceOpen] = useState(false);
   const [studentViewMode, setStudentViewMode] =
     useState<StudentViewMode>("follow");
   const [studentCanEdit, setStudentCanEdit] = useState(true);
@@ -6452,12 +6453,12 @@ export default function TutoringBoard() {
   );
   const referenceTableButton = (
     <button
-      className={`bar-button ${periodicTableOpen ? "bar-button--active" : ""}`}
+      className={`bar-button ${referenceOpen ? "bar-button--active" : ""}`}
       type="button"
-      aria-expanded={periodicTableOpen}
-      aria-controls="aqa-periodic-table-viewer"
-      onClick={() => setPeriodicTableOpen((open) => !open)}
-      title={periodicTableOpen ? "Hide AQA periodic table" : "Show AQA periodic table"}
+      aria-expanded={referenceOpen}
+      aria-controls="reference-window"
+      onClick={() => setReferenceOpen((open) => !open)}
+      title={referenceOpen ? "Close the AQA periodic table and data booklet" : "AQA periodic table and data booklet"}
     >
       <Icon name="table" />
       <span>Periodic table</span>
@@ -6863,16 +6864,6 @@ export default function TutoringBoard() {
                 <button className="bar-button" type="button" onClick={() => openInvite("student")} title="Show the invite link and QR code">
                   <Icon name="share" />
                   <span>Invite</span>
-                </button>
-                <button
-                  className="bar-button"
-                  type="button"
-                  onClick={() => void openAqaChemistryBooklet()}
-                  disabled={pdfLoading}
-                  title="Open the saved AQA Chemistry booklet as an annotatable PDF"
-                >
-                  <Icon name="upload" />
-                  <span>{pdfLoading ? "Opening…" : "AQA PDF"}</span>
                 </button>
                 {referenceTableButton}
                 <button
@@ -7607,45 +7598,19 @@ export default function TutoringBoard() {
           </div>
           </div>
 
-          {periodicTableOpen ? (
-            <div className="reference-viewer-backdrop" role="presentation">
-              <section
-                className="reference-viewer"
-                id="aqa-periodic-table-viewer"
-                role="dialog"
-                aria-modal="true"
-                aria-labelledby="aqa-periodic-table-title"
-              >
-                <header className="reference-viewer__header">
-                  <div>
-                    <span className="eyebrow">AQA A-LEVEL CHEMISTRY</span>
-                    <h2 id="aqa-periodic-table-title">Periodic table &amp; data booklet</h2>
-                  </div>
-                  <div className="reference-viewer__actions">
-                  <a
-                      className="toolbar-button"
-                      href="/aqa-a-level-chemistry-insert.pdf"
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      Open PDF
-                    </a>
-                    <button
-                      className="icon-button"
-                      type="button"
-                      aria-label="Close AQA periodic table"
-                      onClick={() => setPeriodicTableOpen(false)}
-                    >
-                      <Icon name="x" />
-                    </button>
-                  </div>
-                </header>
-                <iframe
-                  title="AQA A-level Chemistry insert, periodic table on page 2"
-                  src="/aqa-a-level-chemistry-insert.pdf#page=2"
-                />
-              </section>
-            </div>
+          {referenceOpen ? (
+            <ReferenceWindow
+              closeIcon={<Icon name="x" />}
+              onClose={() => setReferenceOpen(false)}
+              onAddToBoard={
+                role === "tutor"
+                  ? () => {
+                      setReferenceOpen(false);
+                      void openAqaChemistryBooklet();
+                    }
+                  : undefined
+              }
+            />
           ) : null}
 
           {joinPromptVisible && role === "student" ? (
