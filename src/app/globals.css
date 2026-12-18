@@ -1326,12 +1326,21 @@ label:focus-within {
   display: grid;
 }
 
-.page-text__editor::after {
-  content: attr(data-value) " ";
+.page-text__mirror {
   grid-area: 1 / 1;
-  visibility: hidden;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
+  pointer-events: none;
+  white-space: pre-wrap;
+}
+
+/* Thickened rather than a bold font, so letters keep their width and the
+   styled copy lines up exactly with the textarea's caret and selection. */
+.page-text__bold {
+  -webkit-text-stroke: 0.045em currentColor;
+}
+
+.text-bold-button {
+  font-weight: 700;
 }
 
 .page-text textarea {
@@ -1353,7 +1362,16 @@ label:focus-within {
   width: 100%;
 }
 
+.page-text textarea {
+  -webkit-text-fill-color: transparent;
+}
+
+.page-text textarea::selection {
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
 .page-text textarea::placeholder {
+  -webkit-text-fill-color: currentColor;
   color: currentColor;
   opacity: 0.45;
 }

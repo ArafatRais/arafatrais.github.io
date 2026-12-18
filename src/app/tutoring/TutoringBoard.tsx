@@ -16,6 +16,8 @@ import type * as Y from "yjs";
 import { createPeerSync } from "./peerSync";
 import { EMU_PER_PT, isPowerPointFile, readPowerPoint, type Deck } from "./pptx";
 import { ReferenceWindow } from "./ReferenceWindow";
+import { allBold, dropStyle, remapRuns, removeChars, richSegments, styleRange } from "./richText";
+import type { TextRun } from "./richText";
 import { SlideView, slideClicks } from "./SlideView";
 import {
   createStudentCode,
@@ -199,6 +201,10 @@ type TextBox = {
   color: string;
   fontSize: number;
   author: Role;
+  /** The whole box in bold. */
+  bold?: boolean;
+  /** Bold or coloured parts of the text. */
+  styles?: TextRun[];
 };
 
 type BoardSnapshot = {
@@ -724,6 +730,31 @@ function inkPath(points: Point[], aspect: number) {
 /** Stored widths were tuned for the stretched layer; keep the same look. */
 function inkStrokeWidth(width: number, aspect: number) {
   return width * INK_SCALE * Math.sqrt(aspect);
+}
+
+/** New text for a box, carrying its bold and coloured parts along. */
+function withText(textBox: TextBox, text: string): TextBox {
+  return { ...textBox, text, styles: remapRuns(textBox.text, text, textBox.styles) };
+}
+
+function RichText({ textBox }: { textBox: TextBox }) {
+  return (
+    <>
+      {richSegments(textBox.text, textBox.styles, textBox.bold).map((segment, index) =>
+        segment.bold || segment.color ? (
+          <span
+            key={index}
+            className={segment.bold ? "page-text__bold" : undefined}
+            style={segment.color ? { color: segment.color } : undefined}
+          >
+            {segment.text}
+          </span>
+        ) : (
+          segment.text
+        ),
+      )}
+    </>
+  );
 }
 
 type SharedTab = { id: string; kind: DocumentKind; name: string };
@@ -1408,7 +1439,7 @@ export default function TutoringBoard() {
   // their working is easy to tell apart.
   const [inkChoice, setInkColor] = useState<string | null>(null);
   const inkColor = inkChoice ?? (role === "student" ? STUDENT_INK : TUTOR_INK);
-  const [inkWidth, setInkWidth] = useState(0.003);
+  const [inkWidth, setInkWidth] = useState(0.0015);
   const [highlighterWidth, setHighlighterWidth] = useState(0.018);
   const [eraserMode, setEraserMode] = useState<EraserMode>("stroke");
   const [eraserSize, setEraserSize] = useState(0.024);
@@ -4658,7 +4689,7 @@ export default function TutoringBoard() {
   const updateTextBox = (textBoxId: string, value: string) => {
     const textBox = textBoxesRef.current.find((candidate) => candidate.id === textBoxId);
     if (!textBox) return;
-    writeTextBox({ ...textBox, text: value });
+    writeTextBox({ ...textBox, text: value, styles: remapRuns(textBox.text, value, textBox.styles) });
     // Keeps the "typing…" badge alive on the other screen.
     sendPresence({ editingTextId: textBoxId });
   };
@@ -4689,7 +4720,7 @@ export default function TutoringBoard() {
     }
   };
 
-  const updateSelectedTextBoxes = (updates: Partial<Pick<TextBox, "color" | "fontSize">>) => {
+  const updateSelectedTextBoxes = (updates: Partial<Pick<TextBox, "color" | "fontSize" | "bold">>) => {
     const targetIds = new Set(
       textBoxesRef.current
         .filter(
@@ -4700,7 +4731,15 @@ export default function TutoringBoard() {
     if (targetIds.size === 0) return;
     if (!editingTextId) pushHistory();
     const nextTextBoxes = textBoxesRef.current.map((textBox) =>
-      targetIds.has(textBox.id) ? { ...textBox, ...updates } : textBox,
+      targetIds.has(textBox.id)
+        ? {
+            ...textBox,
+            ...updates,
+            // A whole-box change replaces what parts of the box had.
+            ...(updates.color !== undefined ? { styles: dropStyle(textBox.text, textBox.styles, "color") } : {}),
+            ...(updates.bold !== undefined ? { styles: dropStyle(textBox.text, textBox.styles, "bold") } : {}),
+          }
+        : textBox,
     );
     setTextBoxesNow(nextTextBoxes);
     const context = syncContextRef.current;
@@ -4755,18 +4794,80 @@ export default function TutoringBoard() {
     const updated = new Map(
       targets.map((textBox) => [
         textBox.id,
-        {
-          ...textBox,
-          text: textBox.text
+        withText(
+          textBox,
+          textBox.text
             .split("\n")
             .map((line) => (!line ? line : removing ? line.replace(BULLET, "") : line.startsWith(BULLET) ? line : BULLET + line))
             .join("\n"),
-        },
+        ),
       ]),
     );
     const nextTextBoxes = textBoxesRef.current.map((textBox) => updated.get(textBox.id) ?? textBox);
     setTextBoxesNow(nextTextBoxes);
     context?.doc.transact(() => updated.forEach((textBox) => context.textBoxes.set(textBox.id, textBox)));
+  };
+
+  /** The text being typed into, and the selected part of it. */
+  const editorSelection = () => {
+    const editor = textEditorRef.current;
+    const textBox = editingTextId ? textBoxesRef.current.find((candidate) => candidate.id === editingTextId) : undefined;
+    if (!editor || !textBox) return null;
+    return { editor, textBox, start: editor.selectionStart, end: editor.selectionEnd };
+  };
+
+  /** Colour: the selected words while typing, otherwise the whole box. */
+  const applyTextColor = (color: string) => {
+    const selection = editorSelection();
+    if (selection && selection.end > selection.start) {
+      const { textBox, start, end } = selection;
+      writeTextBox({
+        ...textBox,
+        styles: styleRange(textBox.text, textBox.styles, start, end, { color: color === textBox.color ? null : color }),
+      });
+      return;
+    }
+    setInkColor(color);
+    updateSelectedTextBoxes({ color });
+  };
+
+  /** Bold: the selected words while typing, otherwise the whole box. */
+  const toggleTextBold = () => {
+    const selection = editorSelection();
+    if (selection && selection.end > selection.start) {
+      const { textBox, start, end } = selection;
+      // A bold box becomes bold parts, so some of it can be made plain.
+      const base = textBox.bold ? styleRange(textBox.text, textBox.styles, 0, textBox.text.length, { bold: true }) : textBox.styles;
+      const bold = !allBold(textBox.text, base, start, end);
+      writeTextBox({ ...textBox, bold: undefined, styles: styleRange(textBox.text, base, start, end, { bold }) });
+      return;
+    }
+    const targets = textBoxesRef.current.filter(
+      (textBox) => selectedIds.includes(textBox.id) || textBox.id === editingTextId,
+    );
+    if (targets.length === 0) return;
+    const bold = !targets.every((textBox) => textBox.bold || allBold(textBox.text, textBox.styles, 0, textBox.text.length));
+    updateSelectedTextBoxes({ bold: bold || undefined });
+  };
+
+  /** Typing **words** makes them bold. */
+  const applyBoldMarkdown = (textBoxId: string, value: string, caret: number) => {
+    const match = /\*\*([^*\n]+)\*\*$/.exec(value.slice(0, caret));
+    const textBox = textBoxesRef.current.find((candidate) => candidate.id === textBoxId);
+    if (!match || !textBox) return false;
+    const open = caret - match[0].length;
+    const styles = remapRuns(textBox.text, value, textBox.styles);
+    const bolded = styleRange(value, styles, open + 2, caret - 2, { bold: true });
+    const removed = removeChars(value, bolded, [open, open + 1, caret - 2, caret - 1]);
+    writeTextBox({ ...textBox, text: removed.text, styles: removed.runs });
+    sendPresence({ editingTextId: textBoxId });
+    window.requestAnimationFrame(() => {
+      const editor = textEditorRef.current;
+      if (!editor) return;
+      editor.focus();
+      editor.setSelectionRange(caret - 4, caret - 4);
+    });
+    return true;
   };
 
   /** Enter continues a bulleted list; Enter on an empty bullet ends it. */
@@ -5942,31 +6043,71 @@ export default function TutoringBoard() {
         const paddingY = 0.005 * width;
         const maxWidth = textBox.width * width - paddingX * 2;
         const maxHeight = textBox.height * height + lineHeight;
-        const lines: string[] = [];
+        const font = (bold: boolean) => `${bold ? "bold " : ""}${fontSize}px Arial, sans-serif`;
+        // Words made of styled pieces, wrapped into lines like the screen does.
+        type Piece = { text: string; bold: boolean; color: string };
+        const lines: Piece[][] = [];
         context.save();
-        context.font = `${fontSize}px Arial, sans-serif`;
+        const measure = (pieces: Piece[]) =>
+          pieces.reduce((total, piece) => {
+            context.font = font(piece.bold);
+            return total + context.measureText(piece.text).width;
+          }, 0);
+        let offset = 0;
         textBox.text.split("\n").forEach((paragraph) => {
-          const words = paragraph.split(/\s+/).filter(Boolean);
-          let line = "";
-          if (words.length === 0) lines.push("");
-          words.forEach((word) => {
-            const candidate = line ? `${line} ${word}` : word;
-            if (line && context.measureText(candidate).width > maxWidth) {
+          const styled = richSegments(textBox.text, textBox.styles, textBox.bold);
+          // Styles for this paragraph's characters.
+          const chars: { ch: string; bold: boolean; color: string }[] = [];
+          let position = 0;
+          styled.forEach((segment) => {
+            for (const ch of segment.text) {
+              if (position >= offset && position < offset + paragraph.length) {
+                chars.push({ ch, bold: segment.bold, color: segment.color ?? textBox.color });
+              }
+              position += ch.length;
+            }
+          });
+          offset += paragraph.length + 1;
+          const words: Piece[][] = [];
+          let word: Piece[] = [];
+          chars.forEach(({ ch, bold, color }) => {
+            if (/\s/.test(ch)) {
+              if (word.length) words.push(word);
+              word = [];
+              return;
+            }
+            const last = word[word.length - 1];
+            if (last && last.bold === bold && last.color === color) last.text += ch;
+            else word.push({ text: ch, bold, color });
+          });
+          if (word.length) words.push(word);
+          if (words.length === 0) {
+            lines.push([]);
+            return;
+          }
+          let line: Piece[] = [];
+          words.forEach((nextWord) => {
+            const candidate = line.length ? [...line, { text: " ", bold: false, color: textBox.color }, ...nextWord] : nextWord;
+            if (line.length && measure(candidate) > maxWidth) {
               lines.push(line);
-              line = word;
+              line = nextWord;
             } else {
               line = candidate;
             }
           });
-          if (line) lines.push(line);
+          if (line.length) lines.push(line);
         });
-        context.fillStyle = textBox.color;
         context.textBaseline = "middle";
         lines.forEach((line, index) => {
           const top = textBox.y * height + paddingY + index * lineHeight;
-          if (top <= textBox.y * height + maxHeight) {
-            context.fillText(line, textBox.x * width + paddingX, top + lineHeight / 2);
-          }
+          if (top > textBox.y * height + maxHeight) return;
+          let x = textBox.x * width + paddingX;
+          line.forEach((piece) => {
+            context.font = font(piece.bold);
+            context.fillStyle = piece.color;
+            context.fillText(piece.text, x, top + lineHeight / 2);
+            x += context.measureText(piece.text).width;
+          });
         });
         context.restore();
       });
@@ -7067,6 +7208,17 @@ export default function TutoringBoard() {
                     A<span aria-hidden="true">+</span>
                   </button>
                   <button
+                    className="text-bold-button"
+                    type="button"
+                    aria-label="Bold"
+                    title="Bold the selected words, or the whole box (⌘B, or type **words**)"
+                    disabled={!canEdit}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={toggleTextBold}
+                  >
+                    B
+                  </button>
+                  <button
                     type="button"
                     aria-label="Bullet points"
                     title="Bullet points (or type - and a space)"
@@ -7090,8 +7242,8 @@ export default function TutoringBoard() {
                       disabled={!canEdit}
                       onMouseDown={(event) => event.preventDefault()}
                       onClick={() => {
-                        setInkColor(color);
-                        if (textOptionsVisible) updateSelectedTextBoxes({ color });
+                        if (textOptionsVisible) applyTextColor(color);
+                        else setInkColor(color);
                       }}
                       style={{ "--ink-color": color } as CSSProperties}
                     />
@@ -7372,7 +7524,11 @@ export default function TutoringBoard() {
                           onClick={(event) => event.stopPropagation()}
                         >
                           {isEditing ? (
-                            <div className="page-text__editor" data-value={textBox.text}>
+                            <div className="page-text__editor">
+                              {/* The styled words show through the textarea, whose own text is invisible. */}
+                              <div className="page-text__mirror" aria-hidden="true">
+                                <RichText textBox={textBox} />{" "}
+                              </div>
                               <textarea
                                 ref={textEditorRef}
                                 value={textBox.text}
@@ -7390,12 +7546,18 @@ export default function TutoringBoard() {
                                     );
                                     return;
                                   }
+                                  if (value.length > textBox.text.length && value[selectionStart - 1] === "*" && applyBoldMarkdown(textBox.id, value, selectionStart)) return;
                                   updateTextBox(textBox.id, value);
                                 }}
                                 onBlur={() => finishTextEditing(textBox.id)}
                                 onPointerDown={(event) => event.stopPropagation()}
                                 onKeyDown={(event) => {
                                   if (handleTextEditorKey(event, textBox.id)) return;
+                                  if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "b") {
+                                    event.preventDefault();
+                                    toggleTextBold();
+                                    return;
+                                  }
                                   if (
                                     event.key === "Escape" ||
                                     (event.key === "Enter" && (event.metaKey || event.ctrlKey))
@@ -7409,7 +7571,7 @@ export default function TutoringBoard() {
                               />
                             </div>
                           ) : (
-                            <div className="page-text__content">{textBox.text}</div>
+                            <div className="page-text__content"><RichText textBox={textBox} /></div>
                           )}
                           {isInteractive && (isSelected || isEditing) ? (
                             <>
