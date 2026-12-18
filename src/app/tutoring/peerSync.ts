@@ -613,6 +613,16 @@ export async function createPeerSync(
         if (debug) (window as unknown as { __tutoringRoom?: unknown }).__tutoringRoom = room;
         const sendRaw = (message: Uint8Array, target?: string) =>
           channel.send(message, target ? { target } : undefined).catch(() => undefined);
+        // Peers a large catch-up is on its way to. Asked again meanwhile (every
+        // few seconds, while they are still behind), a second full copy would
+        // share the link with the first, and on a slow link the copies pile up
+        // and none of them ever arrives.
+        // Peer -> when the last piece went out (a stuck send stops counting).
+        const catchingUp = new Map<string, number>();
+        const isCatchingUp = (peerId: string) => {
+          const at = catchingUp.get(peerId);
+          return at !== undefined && Date.now() - at < STALLED_TRANSFER_MS;
+        };
         sendRtc = (message, target) => {
           if (message.length <= PART_BYTES) {
             void sendRaw(message, target);
@@ -623,6 +633,7 @@ export async function createPeerSync(
           log("sending in parts", message.length, "bytes", total, "parts");
           const busy = [...links].filter(([peerId]) => !target || peerId === target).map(([, link]) => link);
           busy.forEach((link) => (link.sending += 1));
+          if (target) catchingUp.set(target, Date.now());
           void (async () => {
             for (let index = 0; index < total; index += 1) {
               if (destroyed) return;
@@ -634,22 +645,39 @@ export async function createPeerSync(
               view.setUint32(5, index);
               view.setUint32(9, total);
               part.set(body, PART_HEADER);
-              // One at a time, so a slow link is never asked to buffer the whole file.
-              await sendRaw(part, target);
+              // One at a time, so a slow link is never asked to buffer the whole
+              // file. A piece the link could not take is tried again: a gap
+              // would waste the whole transfer.
+              let sent = false;
+              for (let attempt = 0; attempt < 3 && !sent && !destroyed; attempt += 1) {
+                sent = await channel.send(part, target ? { target } : undefined).then(
+                  () => true,
+                  () => false,
+                );
+              }
+              if (!sent) {
+                log("gave up sending in parts at", index, "of", total);
+                return;
+              }
+              if (target) catchingUp.set(target, Date.now());
             }
-          })().finally(() =>
+          })().finally(() => {
+            if (target) catchingUp.delete(target);
             busy.forEach((link) => {
               link.sending -= 1;
               link.behindSince = null;
-            }),
-          );
+            });
+          });
         };
 
         const handleFrame = (bytes: Uint8Array, peerId: string) => {
           const payload = bytes.subarray(1);
           if (bytes[0] === MESSAGE_STATE_VECTOR) {
             notePeerVector(peerId, payload);
-            sendRtc?.(frame(MESSAGE_UPDATE, YLib.encodeStateAsUpdate(doc, payload)), peerId);
+            const update = frame(MESSAGE_UPDATE, YLib.encodeStateAsUpdate(doc, payload));
+            // Already on its way: they will ask again once it has arrived.
+            if (update.length > PART_BYTES && isCatchingUp(peerId)) return;
+            sendRtc?.(update, peerId);
           } else if (bytes[0] === MESSAGE_UPDATE) {
             YLib.applyUpdate(doc, payload, new RtcOrigin(peerId));
             // Yjs holds back changes that arrive after one it never got. If
