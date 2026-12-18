@@ -1564,6 +1564,7 @@ export default function TutoringBoard() {
   // The tutor restores the last board from local storage, then copies it into
   // the shared document once. Until then, an empty shared map must not wipe it.
   const sharedSeededRef = useRef(false);
+  const readBoardRef = useRef<() => void>(() => undefined);
   const gestureSnapshotRef = useRef<BoardSnapshot | null>(null);
   const straightStrokeRef = useRef(false);
   const strokeStartedAtRef = useRef(0);
@@ -2810,31 +2811,29 @@ export default function TutoringBoard() {
       sharedSeededRef.current = true;
       return;
     }
-    const sharedIsEmpty =
-      context.annotations.size === 0 &&
-      context.images.size === 0 &&
-      context.textBoxes.size === 0;
-    const localHasContent =
-      annotationsRef.current.length > 0 ||
-      imagesRef.current.length > 0 ||
-      textBoxesRef.current.length > 0;
-    if (sharedIsEmpty && localHasContent) {
-      context.doc.transact(() => {
-        annotationsRef.current.forEach((annotation) =>
-          context.annotations.set(annotation.id, annotation),
-        );
-        imagesRef.current.forEach((image) => context.images.set(image.id, image));
-        textBoxesRef.current.forEach((textBox) =>
-          context.textBoxes.set(textBox.id, textBox),
-        );
-      }, "restore");
-    }
-    if (context.paper.size === 0) {
-      context.doc.transact(() => {
-        Object.entries(paperMetaRef.current).forEach(([id, meta]) => context.paper.set(id, meta));
+    // Merge this device's saved board into the room item by item. Another
+    // device (a second tutor device or the student) may hold only part of it,
+    // say the text but not the ink, so "the room has something" is not enough.
+    // Items the room has seen erased stay erased.
+    const known = (map: Y.Map<unknown>, id: string) =>
+      (map as unknown as { _map: Map<string, unknown> })._map.has(id);
+    context.doc.transact(() => {
+      annotationsRef.current.forEach((annotation) => {
+        if (!known(context.annotations, annotation.id)) context.annotations.set(annotation.id, annotation);
       });
-    }
+      imagesRef.current.forEach((image) => {
+        if (!known(context.images, image.id)) context.images.set(image.id, image);
+      });
+      textBoxesRef.current.forEach((textBox) => {
+        if (!known(context.textBoxes, textBox.id)) context.textBoxes.set(textBox.id, textBox);
+      });
+      Object.entries(paperMetaRef.current).forEach(([id, meta]) => {
+        if (!known(context.paper, id)) context.paper.set(id, meta);
+      });
+    }, "restore");
     sharedSeededRef.current = true;
+    // Take in what the room had that this device did not.
+    readBoardRef.current();
   }, [boardHydrated, role, syncGeneration]);
 
   // Share which tabs the tutor has open, so closing one closes it for the
@@ -3614,12 +3613,8 @@ export default function TutoringBoard() {
                 Boolean(value && typeof value === "object" && "id" in value),
             )
             .sort((left, right) => left.id.localeCompare(right.id));
-          if (
-            roleRef.current === "tutor" &&
-            !sharedSeededRef.current &&
-            next.length === 0 &&
-            annotationsRef.current.length > 0
-          ) {
+          if (roleRef.current === "tutor" && !sharedSeededRef.current && (!secondDeviceRef.current || (next.length === 0 && annotationsRef.current.length > 0))) {
+            // The main device keeps its saved board until it is merged into the room.
             return;
           }
           annotationsRef.current = next;
@@ -3639,12 +3634,8 @@ export default function TutoringBoard() {
                 ),
             )
             .sort((left, right) => left.id.localeCompare(right.id));
-          if (
-            roleRef.current === "tutor" &&
-            !sharedSeededRef.current &&
-            next.length === 0 &&
-            imagesRef.current.length > 0
-          ) {
+          if (roleRef.current === "tutor" && !sharedSeededRef.current && (!secondDeviceRef.current || (next.length === 0 && imagesRef.current.length > 0))) {
+            // The main device keeps its saved board until it is merged into the room.
             return;
           }
           imagesRef.current = next;
@@ -3664,12 +3655,8 @@ export default function TutoringBoard() {
                 ),
             )
             .sort((left, right) => left.id.localeCompare(right.id));
-          if (
-            roleRef.current === "tutor" &&
-            !sharedSeededRef.current &&
-            next.length === 0 &&
-            textBoxesRef.current.length > 0
-          ) {
+          if (roleRef.current === "tutor" && !sharedSeededRef.current && (!secondDeviceRef.current || (next.length === 0 && textBoxesRef.current.length > 0))) {
+            // The main device keeps its saved board until it is merged into the room.
             return;
           }
           textBoxesRef.current = next;
@@ -3707,8 +3694,8 @@ export default function TutoringBoard() {
           if (
             roleRef.current === "tutor" &&
             !sharedSeededRef.current &&
-            Object.keys(next).length === 0 &&
-            Object.keys(paperMetaRef.current).length > 0
+            (!secondDeviceRef.current ||
+              (Object.keys(next).length === 0 && Object.keys(paperMetaRef.current).length > 0))
           ) {
             return;
           }
@@ -4123,6 +4110,12 @@ export default function TutoringBoard() {
         readAnnotations();
         readImages();
         readTextBoxes();
+        readBoardRef.current = () => {
+          readAnnotations();
+          readImages();
+          readTextBoxes();
+          readPaper();
+        };
         readLiveStrokes();
         readPaper();
         readSession();
