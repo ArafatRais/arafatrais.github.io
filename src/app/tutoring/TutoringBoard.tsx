@@ -18,6 +18,7 @@ import { EMU_PER_PT, isPowerPointFile, readPowerPoint, type Deck } from "./pptx"
 import { ReferenceWindow } from "./ReferenceWindow";
 import { allBold, dropStyle, remapRuns, removeChars, richSegments, styleRange } from "./richText";
 import type { TextRun } from "./richText";
+import { scribbleSwings, strokesUnderScribble } from "./scribble";
 import { SlideView, slideClicks } from "./SlideView";
 import {
   createStudentCode,
@@ -494,53 +495,6 @@ function sampleLine(start: Point, end: Point, spacing = 0.004) {
     x: start.x + ((end.x - start.x) * index) / steps,
     y: start.y + ((end.y - start.y) * index) / steps,
   }));
-}
-
-// A scribble is a quick back-and-forth stroke: several direction reversals,
-// far more ink than its footprint, drawn fast. Ordinary handwriting rarely
-// passes all three tests at once.
-function isScribbleGesture(points: Point[], durationMs: number, aspect: number) {
-  if (points.length < 10 || durationMs <= 0 || durationMs > 2500) return false;
-  // Work in page-width units on both axes so reversals are judged fairly.
-  const scaled = points.map((point) => ({ x: point.x, y: point.y / aspect }));
-  let length = 0;
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  scaled.forEach((point, index) => {
-    minX = Math.min(minX, point.x);
-    minY = Math.min(minY, point.y);
-    maxX = Math.max(maxX, point.x);
-    maxY = Math.max(maxY, point.y);
-    if (index > 0) {
-      length += Math.hypot(point.x - scaled[index - 1].x, point.y - scaled[index - 1].y);
-    }
-  });
-  const span = Math.max(maxX - minX, maxY - minY);
-  if (span < 0.015 || span > 0.6) return false;
-
-  const reversals = (axis: "x" | "y") => {
-    let count = 0;
-    let direction = 0;
-    let anchor = scaled[0][axis];
-    scaled.forEach((point) => {
-      const delta = point[axis] - anchor;
-      if (Math.abs(delta) < span * 0.18) return;
-      const nextDirection = Math.sign(delta);
-      if (direction !== 0 && nextDirection !== direction) count += 1;
-      direction = nextDirection;
-      anchor = point[axis];
-    });
-    return count;
-  };
-
-  const speed = length / durationMs; // page widths per millisecond
-  return (
-    Math.max(reversals("x"), reversals("y")) >= 4 &&
-    length / span >= 3.2 &&
-    speed >= 0.0003
-  );
 }
 
 // Shapes are stored as ordinary ink segments, so the eraser, selection,
@@ -1519,7 +1473,10 @@ export default function TutoringBoard() {
   const imagesRef = useRef<PageImage[]>([]);
   const textBoxesRef = useRef<TextBox[]>([]);
   const activePointerPageRef = useRef(1);
-  const panTouchRef = useRef<{ x: number; y: number; distance: number } | null>(null);
+  /** The two fingers of a pinch or two-finger scroll, and where they last were. */
+  const panTouchRef = useRef<{ ids: [number, number]; x: number; y: number; distance: number } | null>(null);
+  /** The spot on the page the two fingers took hold of; it stays under them. */
+  const pinchHoldRef = useRef<{ page: number; fx: number; fy: number; zooming: boolean; distance: number; zoom: number } | null>(null);
   const touchGestureRef = useRef(false);
   // True while the Apple Pencil is down, so a palm cannot start a pinch.
   const penDownRef = useRef(false);
@@ -1851,14 +1808,14 @@ export default function TutoringBoard() {
   useLayoutEffect(() => {
     const anchor = zoomAnchorRef.current;
     const stage = stageRef.current;
-    zoomAnchorRef.current = null;
     if (!anchor || !stage) return;
+    zoomAnchorRef.current = null;
     const element = pageElementsRef.current.get(anchor.page);
     if (!element) return;
     const rect = element.getBoundingClientRect();
     stage.scrollLeft += rect.left + anchor.fx * rect.width - anchor.ax;
     stage.scrollTop += rect.top + anchor.fy * rect.height - anchor.ay;
-  }, [zoom]);
+  }, [stageSize.width, zoom]);
 
   useEffect(() => {
     if (
@@ -2995,18 +2952,48 @@ export default function TutoringBoard() {
     claimStudentViewRef.current = claimStudentView;
   }, [claimStudentView]);
 
+  /** The page at (or nearest to) a client position, and how far across and down it. */
+  const pageSpotAt = useCallback((x: number, y: number) => {
+    let best: { page: number; rect: DOMRect; distance: number } | null = null;
+    pageElementsRef.current.forEach((element, page) => {
+      if (!element.isConnected) return;
+      const rect = element.getBoundingClientRect();
+      if (rect.height === 0) return;
+      const distance = y < rect.top ? rect.top - y : y > rect.bottom ? y - rect.bottom : 0;
+      if (!best || distance < best.distance) best = { page, rect, distance };
+    });
+    const found = best as { page: number; rect: DOMRect; distance: number } | null;
+    return found
+      ? {
+          page: found.page,
+          fx: (x - found.rect.left) / found.rect.width,
+          fy: (y - found.rect.top) / found.rect.height,
+        }
+      : null;
+  }, []);
+
   // Track the stage size: the tutor resends their view when it changes, and
   // the student refits the tutor's view to it.
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage || typeof ResizeObserver === "undefined") return;
+    let width = stage.clientWidth;
     const observer = new ResizeObserver(() => {
+      // Turning the iPad or resizing the window changes the page size: keep
+      // the same part of the same page at the top.
+      if (stage.clientWidth !== width && !followLockedRef.current && !zoomAnchorRef.current) {
+        const view = stage.getBoundingClientRect();
+        const ax = view.left + view.width / 2;
+        const spot = pageSpotAt(ax, view.top);
+        if (spot) zoomAnchorRef.current = { ...spot, ax, ay: view.top };
+      }
+      width = stage.clientWidth;
       setStageSize({ width: stage.clientWidth, height: stage.clientHeight });
       if (roleRef.current === "tutor") scheduleTutorViewportSync();
     });
     observer.observe(stage);
     return () => observer.disconnect();
-  }, [scheduleTutorViewportSync]);
+  }, [pageSpotAt, scheduleTutorViewportSync]);
 
   // React registers wheel and touch handlers as passive, so stop the browser's
   // own page zoom here; the board handles pinch and ⌘/Ctrl+scroll itself.
@@ -3224,24 +3211,8 @@ export default function TutoringBoard() {
     const stageRect = stage.getBoundingClientRect();
     const ax = anchor?.x ?? stageRect.left + stageRect.width / 2;
     const ay = anchor?.y ?? stageRect.top + stageRect.height / 2;
-    let best: { page: number; rect: DOMRect; distance: number } | null = null;
-    pageElementsRef.current.forEach((element, page) => {
-      if (!element.isConnected) return;
-      const rect = element.getBoundingClientRect();
-      if (rect.height === 0) return;
-      const distance = ay < rect.top ? rect.top - ay : ay > rect.bottom ? ay - rect.bottom : 0;
-      if (!best || distance < best.distance) best = { page, rect, distance };
-    });
-    const found = best as { page: number; rect: DOMRect; distance: number } | null;
-    zoomAnchorRef.current = found
-      ? {
-          page: found.page,
-          fx: (ax - found.rect.left) / found.rect.width,
-          fy: (ay - found.rect.top) / found.rect.height,
-          ax,
-          ay,
-        }
-      : null;
+    const spot = pageSpotAt(ax, ay);
+    zoomAnchorRef.current = spot ? { ...spot, ax, ay } : null;
     zoomRef.current = next;
     setZoom(next);
   };
@@ -3255,6 +3226,8 @@ export default function TutoringBoard() {
     const stage = stageRef.current;
     const element = pageElementsRef.current.get(view.page);
     if (!stage || !element || view.documentId !== activeDocumentIdRef.current) return;
+    // Fingers on this screen win over the other device's view.
+    if (pinchHoldRef.current) return;
     const rect = element.getBoundingClientRect();
     if (rect.width <= 0) return;
     const current = zoomRef.current;
@@ -3360,22 +3333,52 @@ export default function TutoringBoard() {
     setLassoPoints([]);
     selectionDragRef.current = null;
     resizeRef.current = null;
-    const center = touchCenter(fingersOf(event.touches));
-    panTouchRef.current = { ...center, distance: touchDistance(fingersOf(event.touches)) };
+    // A third finger joining (often a palm) leaves the first two in charge.
+    if (!panTouchRef.current) holdPage(fingersOf(event.touches).slice(0, 2));
+  };
+
+  /** Take hold of the page with these two fingers. */
+  const holdPage = (pair: { identifier: number; clientX: number; clientY: number }[]) => {
+    const center = touchCenter(pair);
+    const distance = touchDistance(pair);
+    panTouchRef.current = { ids: [pair[0].identifier, pair[1].identifier], ...center, distance };
+    const stage = stageRef.current;
+    if (!stage || followLockedRef.current) return;
+    // The first finger may already have the browser scrolling, which would
+    // carry on under the pinch and fling the board to another page. Scrolling
+    // from code still works while this is hidden.
+    stage.style.overflowY = "hidden";
+    const spot = pageSpotAt(center.x, center.y);
+    pinchHoldRef.current = spot ? { ...spot, zooming: false, distance, zoom: zoomRef.current } : null;
+  };
+
+  const releasePage = () => {
+    panTouchRef.current = null;
+    if (stageRef.current) stageRef.current.style.overflowY = "";
+    if (!pinchHoldRef.current) return;
+    pinchHoldRef.current = null;
+    // The page number waited for the fingers to lift.
+    window.requestAnimationFrame(() => {
+      if (!pinchHoldRef.current) zoomAnchorRef.current = null;
+      stageRef.current?.dispatchEvent(new Event("scroll"));
+    });
   };
 
   const handleStageTouchMove = (event: TouchEvent<HTMLDivElement>) => {
-    if (fingersOf(event.touches).length < 2) {
+    const fingers = fingersOf(event.touches);
+    if (fingers.length < 2) {
       if (followLockedRef.current) event.preventDefault();
       return;
     }
-    if (!panTouchRef.current) return;
+    const previous = panTouchRef.current;
+    if (!previous) return;
+    const pair = previous.ids.flatMap((id) => fingers.filter((touch) => touch.identifier === id));
+    if (pair.length < 2) return;
     event.preventDefault();
+    const center = touchCenter(pair);
+    const distance = touchDistance(pair);
+    panTouchRef.current = { ids: previous.ids, ...center, distance };
     if (followLockedRef.current) {
-      const center = touchCenter(fingersOf(event.touches));
-      const distance = touchDistance(fingersOf(event.touches));
-      const previous = panTouchRef.current;
-      panTouchRef.current = { ...center, distance };
       const stage = event.currentTarget.getBoundingClientRect();
       if (previous.distance > 0 && distance > 0) {
         zoomFollowView(distance / previous.distance, {
@@ -3386,25 +3389,47 @@ export default function TutoringBoard() {
       panFollowView(previous.x - center.x, previous.y - center.y);
       return;
     }
-    const center = touchCenter(fingersOf(event.touches));
-    const distance = touchDistance(fingersOf(event.touches));
-    const previousDistance = panTouchRef.current.distance;
-    const scaleFactor = previousDistance > 0 ? distance / previousDistance : 1;
-    const isPinching = Math.abs(scaleFactor - 1) > 0.008;
-    const delta = {
-      x: center.x - panTouchRef.current.x,
-      y: center.y - panTouchRef.current.y,
-    };
-    panTouchRef.current = { ...center, distance };
-    stageRef.current?.scrollBy({ top: -delta.y, left: -delta.x });
-    if (isPinching && previousDistance > 0 && distance > 0) {
-      zoomBoard((current) => current * scaleFactor, center);
+    const hold = pinchHoldRef.current;
+    const stage = stageRef.current;
+    const element = hold ? pageElementsRef.current.get(hold.page) : undefined;
+    if (!hold || !stage || !element) return;
+    // Always place the held spot under the fingers, rather than adding up
+    // small moves: a jump from anything else is put right on the next move.
+    const rect = element.getBoundingClientRect();
+    stage.scrollLeft += rect.left + hold.fx * rect.width - center.x;
+    stage.scrollTop += rect.top + hold.fy * rect.height - center.y;
+    // Fingers scrolling together never keep exactly the same distance apart.
+    if (!hold.zooming && Math.abs(distance - hold.distance) > 10) {
+      hold.zooming = true;
+      hold.distance = distance;
     }
+    if (hold.zooming && hold.distance > 0 && distance > 0) {
+      const wanted = (hold.zoom * distance) / hold.distance;
+      const next = Math.min(BOARD_MAX_ZOOM, Math.max(BOARD_MIN_ZOOM, Number(wanted.toFixed(3))));
+      if (wanted > BOARD_MAX_ZOOM || wanted < BOARD_MIN_ZOOM) {
+        // At the limit: turning back responds at once.
+        hold.distance = distance;
+        hold.zoom = next;
+      }
+      if (Math.abs(next - zoomRef.current) >= 0.001) {
+        claimStudentView();
+        zoomRef.current = next;
+        setZoom(next);
+      }
+    }
+    // The new size is laid out after this; the spot is put back then.
+    zoomAnchorRef.current = { page: hold.page, fx: hold.fx, fy: hold.fy, ax: center.x, ay: center.y };
   };
 
   const handleStageTouchEnd = (event: TouchEvent<HTMLDivElement>) => {
-    if (fingersOf(event.touches).length < 2) panTouchRef.current = null;
-    if (fingersOf(event.touches).length === 0) touchGestureRef.current = false;
+    const fingers = fingersOf(event.touches);
+    const held = panTouchRef.current;
+    if (held && !held.ids.every((id) => fingers.some((touch) => touch.identifier === id))) {
+      releasePage();
+      // One of three fingers lifted: carry on with the two still down.
+      if (fingers.length >= 2) holdPage(fingers.slice(0, 2));
+    }
+    if (fingers.length === 0) touchGestureRef.current = false;
   };
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -4172,7 +4197,8 @@ export default function TutoringBoard() {
     const measure = () => {
       frame = null;
       // A following student's page comes from the tutor.
-      if (followLockedRef.current || currentStrokeRef.current.length > 0) return;
+      // Nor does it change under two fingers: the page settles when they lift.
+      if (followLockedRef.current || currentStrokeRef.current.length > 0 || pinchHoldRef.current) return;
       const view = stage.getBoundingClientRect();
       let best = 0;
       let bestShown = 0;
@@ -5054,7 +5080,7 @@ export default function TutoringBoard() {
       penDownRef.current = true;
       // A pen landing mid "pinch" (really a palm) wins over the gesture.
       touchGestureRef.current = false;
-      panTouchRef.current = null;
+      releasePage();
     }
     const point = pointFromEvent(event);
     const targetPage = Number(event.currentTarget.dataset.page) || pageNumber;
@@ -5578,31 +5604,29 @@ export default function TutoringBoard() {
   };
 
   const tryScribbleErase = (points: Point[], endedAt: number) => {
-    const pageElement = pageElementsRef.current.get(activePointerPageRef.current);
-    const aspect = pageElement
-      ? pageElement.offsetHeight / Math.max(pageElement.offsetWidth, 1)
-      : DEFAULT_PAPER.height / DEFAULT_PAPER.width;
-    const duration = endedAt - strokeStartedAtRef.current;
-    if (!isScribbleGesture(points, duration, aspect)) return false;
+    // Judge it in screen pixels: how big and how fast the hand moved, however
+    // far the page is zoomed.
+    const { pixel, aspect } = strokeScaleRef.current;
+    if (pixel <= 0) return false;
+    const toScreen = (point: Point) => ({ x: point.x / pixel, y: (point.y * aspect) / pixel });
+    const swings = scribbleSwings(points.map(toScreen), endedAt - strokeStartedAtRef.current);
+    if (!swings) return false;
 
     const pad = 0.006;
     const minX = Math.min(...points.map((point) => point.x)) - pad;
     const maxX = Math.max(...points.map((point) => point.x)) + pad;
     const minY = Math.min(...points.map((point) => point.y)) - pad;
     const maxY = Math.max(...points.map((point) => point.y)) + pad;
-    const inside = (point: Point) =>
-      point.x >= minX && point.x <= maxX && point.y >= minY && point.y <= maxY;
     const page = activePointerPageRef.current;
 
-    const doomedAnnotations = new Set(
+    const doomedAnnotations = strokesUnderScribble(
+      swings,
       annotationsRef.current
-        .filter((annotation) => {
-          if (annotation.documentId !== activeDocumentId || annotation.page !== page) return false;
-          const all = getAnnotationSegments(annotation).flat();
-          if (all.length === 0) return false;
-          return all.filter(inside).length / all.length >= 0.35;
-        })
-        .map((annotation) => annotation.id),
+        .filter((annotation) => annotation.documentId === activeDocumentId && annotation.page === page)
+        .map((annotation) => ({
+          id: annotation.id,
+          lines: getAnnotationSegments(annotation).map((line) => line.map(toScreen)),
+        })),
     );
     const doomedText = new Set(
       textBoxesRef.current
@@ -8166,7 +8190,7 @@ export default function TutoringBoard() {
               <div><dt>L</dt><dd>Laser</dd></div>
               <div><dt>⌘Z</dt><dd>Undo · ⇧⌘Z redo</dd></div>
               <div><dt>⇧ drag</dt><dd>Straight line</dd></div>
-              <div><dt>Scribble</dt><dd>Fast zig-zag over ink erases it</dd></div>
+              <div><dt>Scribble</dt><dd>A fast zig-zag back and forth over ink (6 or more swings) erases it</dd></div>
               <div><dt>⌘V</dt><dd>Paste a photo</dd></div>
               <div><dt>Esc</dt><dd>Finish text · clear selection</dd></div>
             </dl>
