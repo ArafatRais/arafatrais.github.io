@@ -1190,6 +1190,7 @@ label:focus-within {
   flex-direction: column;
   flex: 1 1 auto;
   min-height: 0;
+  overflow-anchor: none; /* The board keeps its own place. */
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -1199,6 +1200,11 @@ label:focus-within {
   scrollbar-color: var(--line-strong) transparent;
   scrollbar-width: thin;
   touch-action: pan-y;
+}
+
+.canvas-stage--tool-ready,
+.canvas-stage--tool-ready .annotation-layer {
+  touch-action: none !important;
 }
 
 .canvas-stage--follow {
@@ -1288,7 +1294,7 @@ label:focus-within {
   border: 1px solid transparent;
   border-radius: 2px;
   font-family: Arial, Helvetica, sans-serif;
-  line-height: 1.25;
+  line-height: var(--line-spacing, 1.25);
   padding: 0.5% 0.8%;
   position: absolute;
   white-space: pre-wrap;
@@ -1317,8 +1323,12 @@ label:focus-within {
   cursor: text;
 }
 
-.page-text__content {
-  min-height: 1.25em;
+/* The space above the first line is taken back, so changing the spacing moves
+   the lines below it and leaves the first where it is. */
+.page-text__content,
+.page-text__editor {
+  margin-block: calc((1.25 - var(--line-spacing, 1.25)) * 0.5em);
+  min-height: calc(var(--line-spacing, 1.25) * 1em);
 }
 
 /* Grid trick: an invisible copy of the text sizes the textarea to fit. */
@@ -1352,7 +1362,7 @@ label:focus-within {
   font: inherit;
   grid-area: 1 / 1;
   line-height: inherit;
-  min-height: 1.25em;
+  min-height: calc(var(--line-spacing, 1.25) * 1em);
   outline: 0;
   overflow: hidden;
   overflow-wrap: anywhere;
@@ -1897,6 +1907,14 @@ label:focus-within {
 .text-size-control button:disabled {
   cursor: default;
   opacity: 0.4;
+}
+
+.text-size-control input {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  padding: 4px 0;
+  width: 40px;
 }
 
 .text-size-control .mono {
@@ -2475,6 +2493,32 @@ label:focus-within {
   margin-top: 8px;
   padding: 10px 11px;
   width: 100%;
+}
+
+.delete-page__thumb {
+  border: 1px solid var(--line-strong);
+  display: block;
+  margin: 0 0 14px;
+  max-height: 170px;
+  max-width: 170px;
+}
+
+.export-dialog__pages {
+  align-items: center;
+  color: var(--muted);
+  display: flex;
+  font-size: 0.76rem;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.export-dialog__pages > * {
+  margin-top: 0;
+}
+
+.export-dialog__pages .export-dialog__input {
+  text-align: center;
+  width: 64px;
 }
 
 .export-dialog__input::placeholder {

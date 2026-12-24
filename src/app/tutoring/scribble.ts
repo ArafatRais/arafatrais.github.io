@@ -2,10 +2,10 @@
 export type Dot = { x: number; y: number };
 
 /** Longest a scribble may take. */
-const MAX_MS = 2500;
+const MAX_MS = 3500;
 /** Letters are smaller than this on screen, or drawn slower than this. */
 const MIN_SPAN = 36;
-const MIN_SPEED = 0.55; // px per ms
+const MIN_SPEED = 0.3; // px per ms
 /** Swings back and forth, each covering this share of the scribble's size. */
 const MIN_SWINGS = 6;
 const SWING_SHARE = 0.4;

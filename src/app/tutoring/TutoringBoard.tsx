@@ -44,7 +44,8 @@ import type { PeerSync, PeerTransport, Presence } from "./peerSync";
 type Tool = "select" | "pen" | "highlighter" | "eraser" | "laser" | "text" | "shape";
 type ShapeKind = "line" | "arrow" | "rect" | "ellipse";
 type PaperStyle = "plain" | "lined" | "grid" | "graph";
-type PaperMeta = { style: PaperStyle; pages: number };
+/** Per document: notes paper, and the pages deleted from view (their numbers in the file). */
+type PaperMeta = { style: PaperStyle; pages: number; removed?: number[] };
 type EraserMode = "standard" | "stroke";
 type LaserMode = "line" | "dot";
 type Role = "tutor" | "student";
@@ -206,6 +207,8 @@ type TextBox = {
   bold?: boolean;
   /** Bold or coloured parts of the text. */
   styles?: TextRun[];
+  /** Distance between lines, as a multiple of the font size. */
+  lineSpacing?: number;
 };
 
 type BoardSnapshot = {
@@ -290,6 +293,9 @@ const DEFAULT_PAPER = { width: 612, height: 792 };
 const TUTOR_INK = "#111111";
 const STUDENT_INK = "#386b8c";
 const TEXT_SIZE_STEPS = [0.016, 0.019, 0.022, 0.026, 0.031, 0.037, 0.044, 0.052, 0.062];
+const LINE_SPACING = 1.25;
+const LINE_SPACING_MIN = 0.8;
+const LINE_SPACING_MAX = 5;
 const TEXT_SIZE_MIN = TEXT_SIZE_STEPS[0];
 const TEXT_SIZE_MAX = TEXT_SIZE_STEPS[TEXT_SIZE_STEPS.length - 1];
 const SESSION_STORAGE_KEY = "arafatrais-tutoring-session-code";
@@ -331,9 +337,19 @@ function dataUrlToBytes(value: string) {
   return new Uint8Array(base64ToArrayBuffer(value.split(",")[1] ?? ""));
 }
 
+const plainFileName = (name: string) => name.replace(/\.(pdf|pptx?)$/i, "");
+
+/** The nearest page after (or before) `page` that has not been deleted. */
+function nextShownPage(page: number, direction: 1 | -1, count: number, removed: readonly number[] = []) {
+  for (let next = page + direction; next >= 1 && next <= count; next += direction) {
+    if (!removed.includes(next)) return next;
+  }
+  return null;
+}
+
 function getExportFileName(customName: string, documentName: string) {
   const requestedName = customName.trim();
-  const baseName = requestedName || `${documentName.replace(/\.(pdf|pptx)$/i, "")}-annotated`;
+  const baseName = requestedName || plainFileName(documentName);
   const safeName = baseName.replace(/[\\/:*?"<>|]+/g, "-").trim();
   return `${safeName.replace(/\.pdf$/i, "") || "annotated-document"}.pdf`;
 }
@@ -1023,6 +1039,14 @@ function Icon({ name }: { name: string }) {
     );
   }
 
+  if (name === "trash") {
+    return (
+      <svg {...common}>
+        <path d="M4 7h16M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13M10 11v5.5M14 11v5.5" />
+      </svg>
+    );
+  }
+
   if (name === "bookmark") {
     return (
       <svg {...common}>
@@ -1399,6 +1423,9 @@ export default function TutoringBoard() {
   const [eraserSize, setEraserSize] = useState(0.024);
   const [laserMode, setLaserMode] = useState<LaserMode>("line");
   const [textFontSize, setTextFontSize] = useState(0.026);
+  const [lineSpacing, setLineSpacing] = useState(LINE_SPACING);
+  /** What is being typed into the line spacing field, until it is left. */
+  const [lineSpacingDraft, setLineSpacingDraft] = useState<string | null>(null);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
   // Slides: how many animation clicks of the current slide have played.
@@ -1431,6 +1458,9 @@ export default function TutoringBoard() {
   const [exportDocumentId, setExportDocumentId] = useState<string | null>(null);
   const [exportName, setExportName] = useState("");
   const [exportCloseAfterSave, setExportCloseAfterSave] = useState(false);
+  const [exportFrom, setExportFrom] = useState("1");
+  const [exportTo, setExportTo] = useState("");
+  const [deletePageOpen, setDeletePageOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [syncGeneration, setSyncGeneration] = useState(0);
   const [presenceSignal] = useState(() => createSignal<RemotePresence>({}));
@@ -1672,6 +1702,12 @@ export default function TutoringBoard() {
   const canEdit = role === "tutor" || studentCanEdit;
   const activePaper: PaperMeta = paperMeta[activeDocumentId] ?? { style: "plain", pages: 1 };
   const effectivePageCount = documentKind === "blank" ? activePaper.pages : pageCount;
+  // Deleted pages are only left out, so the ink on every other page keeps its
+  // place and they can be brought back. People see the pages renumbered.
+  const removedPages = activePaper.removed ?? [];
+  const removedKey = removedPages.join(",");
+  const pageLabel = (page: number) => page - removedPages.filter((removed) => removed < page).length;
+  const shownPageCount = Math.max(1, effectivePageCount - removedPages.length);
   const visibleTool = canEdit ? activeTool : "select";
   const textOptionsHasSelection =
     editingTextId !== null ||
@@ -1793,6 +1829,31 @@ export default function TutoringBoard() {
     };
   }, []);
 
+  // Changing tool redraws the board, and an iPad that is kept waiting starts
+  // to scroll with whatever touches it next. For a moment after a tap on the
+  // bars the page cannot be scrolled by touch at all, so the pen always writes.
+  useEffect(() => {
+    let timer: number | null = null;
+    const onDown = (event: globalThis.PointerEvent) => {
+      const stage = stageRef.current;
+      if (!stage || !(event.target instanceof Element)) return;
+      const onBar = Boolean(event.target.closest(".board-bar"));
+      const stillWriting = timer !== null && event.pointerType === "pen" && stage.contains(event.target);
+      if (!onBar && !stillWriting) return;
+      stage.classList.add("canvas-stage--tool-ready");
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        stageRef.current?.classList.remove("canvas-stage--tool-ready");
+      }, 1500);
+    };
+    window.addEventListener("pointerdown", onDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onDown, true);
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, []);
+
   // Close the tool settings menu on a tap elsewhere or a tool change.
   useEffect(() => {
     if (!toolMenuOpen) return;
@@ -1815,7 +1876,7 @@ export default function TutoringBoard() {
     const rect = element.getBoundingClientRect();
     stage.scrollLeft += rect.left + anchor.fx * rect.width - anchor.ax;
     stage.scrollTop += rect.top + anchor.fy * rect.height - anchor.ay;
-  }, [stageSize.width, zoom]);
+  }, [removedKey, stageSize.width, zoom]);
 
   useEffect(() => {
     if (
@@ -2004,6 +2065,13 @@ export default function TutoringBoard() {
     });
   }, []);
 
+  /** A newly opened document starts at its first page, not where the last one was scrolled to. */
+  const startAtTop = useCallback((documentId: string) => {
+    pendingPlaceRef.current = { documentId, place: { page: 1, offset: 0 } };
+    zoomAnchorRef.current = null;
+    if (stageRef.current) stageRef.current.scrollTop = 0;
+  }, []);
+
   const loadPdfFile = useCallback(
     async (file: File, shareWithPeer: boolean, documentIdHint?: string) => {
       setPdfLoading(true);
@@ -2044,6 +2112,7 @@ export default function TutoringBoard() {
         setDocumentKind("pdf");
         setDocumentName(file.name);
         setActiveDocumentId(documentId);
+        if (shareWithPeer && pendingPlaceRef.current?.documentId !== documentId) startAtTop(documentId);
         setPdfPagePreviews([]);
         pendingBlankDocumentRef.current = null;
         pageCountRef.current = document.numPages;
@@ -2073,7 +2142,7 @@ export default function TutoringBoard() {
         setPdfLoading(false);
       }
     },
-    [clearHistory, publishPdf, registerOpenDocument, renderPdfPage, renderPdfPages],
+    [clearHistory, publishPdf, registerOpenDocument, renderPdfPage, renderPdfPages, startAtTop],
   );
 
   /** Put an already-read deck on the board at `page`, with `step` clicks played. */
@@ -2136,6 +2205,7 @@ export default function TutoringBoard() {
         const session = syncContextRef.current?.session;
         const sharedPage = Number(session?.get("page"));
         const sharedStep = Number(session?.get("slideStep"));
+        if (shareWithPeer && pendingPlaceRef.current?.documentId !== documentId) startAtTop(documentId);
         const joining = !shareWithPeer && session?.get("documentId") === documentId;
         showSlidesDocument(
           nextDocument,
@@ -2163,7 +2233,7 @@ export default function TutoringBoard() {
         setPdfLoading(false);
       }
     },
-    [publishPdf, showSlidesDocument],
+    [publishPdf, showSlidesDocument, startAtTop],
   );
 
   /** Open a shared file: a PowerPoint deck or a PDF. */
@@ -2212,6 +2282,7 @@ export default function TutoringBoard() {
     openDocumentsRef.current = next;
     setOpenDocuments(next);
     setActiveDocumentId(blankDocument.id);
+    startAtTop(blankDocument.id);
     setDocumentKind("blank");
     setDocumentName(blankDocument.name);
     setPdfFile(null);
@@ -2385,7 +2456,7 @@ export default function TutoringBoard() {
     JSON.stringify([
       annotationsRef.current.map((annotation) => [annotation.id, annotation.points.length]),
       imagesRef.current.map((image) => [image.id, image.x, image.y]),
-      textBoxesRef.current.map((textBox) => [textBox.id, textBox.text, textBox.x, textBox.y]),
+      textBoxesRef.current.map((textBox) => [textBox.id, textBox.text, textBox.x, textBox.y, textBox.lineSpacing]),
       paperMetaRef.current,
       openDocumentsRef.current.map((document) => document.id),
     ]);
@@ -2831,6 +2902,11 @@ export default function TutoringBoard() {
     }
   }, [boardHydrated, openDocuments, role, syncGeneration]);
 
+  const pageNumberRef = useRef(pageNumber);
+  useEffect(() => {
+    pageNumberRef.current = pageNumber;
+  }, [pageNumber]);
+
   /** The page filling the middle of the tutor's screen, and how much of it shows. */
   const measureTutorView = useCallback((): FollowView | null => {
     const stage = stageRef.current;
@@ -2847,7 +2923,9 @@ export default function TutoringBoard() {
       if (bounds.width <= 0 || bounds.height <= 0) return;
       const overlap = Math.max(0, Math.min(bounds.bottom, top + height) - Math.max(bounds.top, top));
       // Prefer the page under the middle of the screen, then the most visible.
-      const score = (bounds.top <= middle && bounds.bottom >= middle ? height : 0) + overlap;
+      // A short page being used counts first while all of it shows.
+      const inUse = page === pageNumberRef.current && overlap >= bounds.height - 2;
+      const score = (inUse ? height * 2 : 0) + (bounds.top <= middle && bounds.bottom >= middle ? height : 0) + overlap;
       if (!best || score > best.score) best = { page, bounds, score };
     });
     if (!best) return null;
@@ -2936,7 +3014,7 @@ export default function TutoringBoard() {
   useEffect(() => {
     if (role !== "tutor") return;
     scheduleTutorViewportSync();
-  }, [role, scheduleTutorViewportSync, zoom, pdfPagePreviews.length, activeDocumentId]);
+  }, [role, scheduleTutorViewportSync, zoom, pageNumber, pdfPagePreviews.length, activeDocumentId]);
 
   /** While the tutor devices mirror each other, the one being used leads. */
   const claimStudentView = useCallback(() => {
@@ -2981,7 +3059,7 @@ export default function TutoringBoard() {
     const observer = new ResizeObserver(() => {
       // Turning the iPad or resizing the window changes the page size: keep
       // the same part of the same page at the top.
-      if (stage.clientWidth !== width && !followLockedRef.current && !zoomAnchorRef.current) {
+      if (stage.clientWidth !== width && stage.scrollTop > 0 && !followLockedRef.current && !zoomAnchorRef.current) {
         const view = stage.getBoundingClientRect();
         const ax = view.left + view.width / 2;
         const spot = pageSpotAt(ax, view.top);
@@ -3045,6 +3123,12 @@ export default function TutoringBoard() {
       const element = pageElementsRef.current.get(pending.place.page);
       if (!stage || !element) return;
       pendingPlaceRef.current = null;
+      if (pending.place.page === 1 && pending.place.offset <= 0) {
+        stage.scrollTop = 0;
+        setPageNumber(1);
+        scheduleTutorViewportSync();
+        return;
+      }
       const shift =
         element.getBoundingClientRect().top -
         stage.getBoundingClientRect().top +
@@ -3066,7 +3150,15 @@ export default function TutoringBoard() {
       return;
     }
 
-    const boundedPage = Math.min(pageCountRef.current, Math.max(1, nextPage));
+    const removed = paperMetaRef.current[activeDocumentIdRef.current]?.removed;
+    let boundedPage = Math.min(pageCountRef.current, Math.max(1, nextPage));
+    if (removed?.includes(boundedPage)) {
+      const direction = nextPage < pageNumber ? -1 : 1;
+      boundedPage =
+        nextShownPage(boundedPage, direction, pageCountRef.current, removed) ??
+        nextShownPage(boundedPage, direction === 1 ? -1 : 1, pageCountRef.current, removed) ??
+        boundedPage;
+    }
     setPageNumber(boundedPage);
     // A new slide starts before its first click.
     slideStepRef.current = 0;
@@ -3161,15 +3253,20 @@ export default function TutoringBoard() {
     };
     if (direction > 0) {
       if (step < clicks) setStep(step + 1);
-      else if (pageNumber < deck.slides.length) updatePage(pageNumber + 1);
+      else {
+        const next = nextShownPage(pageNumber, 1, deck.slides.length, activePaper.removed);
+        if (next) updatePage(next);
+      }
       return;
     }
     if (step > 0 && clicks > 0) {
       setStep(Math.min(step, clicks) - 1);
-    } else if (pageNumber > 1) {
+    } else {
       // Back onto the previous slide as it finished.
-      updatePage(pageNumber - 1);
-      const previous = deck.slides[pageNumber - 2];
+      const previousPage = nextShownPage(pageNumber, -1, deck.slides.length, activePaper.removed);
+      if (!previousPage) return;
+      updatePage(previousPage);
+      const previous = deck.slides[previousPage - 1];
       if (previous && roleRef.current === "tutor") setStep(slideClicks(previous));
     }
   };
@@ -3714,6 +3811,9 @@ export default function TutoringBoard() {
                 ? (meta.style as PaperStyle)
                 : "plain",
               pages: Math.max(1, Math.min(50, Number(meta.pages) || 1)),
+              ...(Array.isArray(meta.removed) && meta.removed.length > 0
+                ? { removed: meta.removed.filter((page) => Number.isInteger(page)) }
+                : {}),
             };
           });
           if (
@@ -3723,6 +3823,21 @@ export default function TutoringBoard() {
               (Object.keys(next).length === 0 && Object.keys(paperMetaRef.current).length > 0))
           ) {
             return;
+          }
+          // A page deleted on another device must not move the page being read here.
+          const openId = activeDocumentIdRef.current;
+          const stage = stageRef.current;
+          if (
+            stage &&
+            stage.scrollTop > 0 &&
+            !followLockedRef.current &&
+            !zoomAnchorRef.current &&
+            String(next[openId]?.removed ?? "") !== String(paperMetaRef.current[openId]?.removed ?? "")
+          ) {
+            const view = stage.getBoundingClientRect();
+            const ax = view.left + view.width / 2;
+            const spot = pageSpotAt(ax, view.top);
+            if (spot) zoomAnchorRef.current = { ...spot, ax, ay: view.top };
           }
           paperMetaRef.current = next;
           setPaperMeta(next);
@@ -4181,15 +4296,11 @@ export default function TutoringBoard() {
         if (syncContextRef.current === context) syncContextRef.current = null;
       }
     };
-  }, [clearHistory, leadsStudentView, liveSignal, loadDocumentFile, presenceSignal, publishPdf, renderPdfPage, renderPdfPages, sessionCode, showSlidesDocument, syncTutorViewport]);
+  }, [clearHistory, leadsStudentView, liveSignal, loadDocumentFile, pageSpotAt, presenceSignal, publishPdf, renderPdfPage, renderPdfPages, sessionCode, showSlidesDocument, syncTutorViewport]);
 
   // The page number is the page taking up most of the visible board. Pages
   // are often taller than the screen, so this measures on every scroll
   // rather than waiting for a page to cross a fixed share of the view.
-  const pageNumberRef = useRef(pageNumber);
-  useEffect(() => {
-    pageNumberRef.current = pageNumber;
-  }, [pageNumber]);
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage) return;
@@ -4202,15 +4313,18 @@ export default function TutoringBoard() {
       const view = stage.getBoundingClientRect();
       let best = 0;
       let bestShown = 0;
+      let currentWhole = false;
       pageElementsRef.current.forEach((element, page) => {
         const rect = element.getBoundingClientRect();
         const shown = Math.min(rect.bottom, view.bottom) - Math.max(rect.top, view.top);
+        // With several short pages on screen, stay on the one chosen while all of it shows.
+        if (page === pageNumberRef.current && rect.height > 0 && shown >= rect.height - 2) currentWhole = true;
         if (shown > bestShown + 1) {
           best = page;
           bestShown = shown;
         }
       });
-      if (!best || best === pageNumberRef.current) return;
+      if (!best || currentWhole || best === pageNumberRef.current) return;
       pageNumberRef.current = best;
       setPageNumber(best);
       activePointerPageRef.current = best;
@@ -4230,7 +4344,18 @@ export default function TutoringBoard() {
       window.removeEventListener("resize", schedule);
       if (frame !== null) window.cancelAnimationFrame(frame);
     };
-  }, [activeDocumentId, documentKind, leadsStudentView, pdfPagePreviews.length, zoom]);
+  }, [activeDocumentId, documentKind, leadsStudentView, pdfPagePreviews.length, removedKey, zoom]);
+
+  // The page showing was deleted on another device: move to its neighbour.
+  useEffect(() => {
+    const removed = removedKey ? removedKey.split(",").map(Number) : [];
+    if (!removed.includes(pageNumber)) return;
+    const count = effectivePageCount;
+    const neighbour = nextShownPage(pageNumber, 1, count, removed) ?? nextShownPage(pageNumber, -1, count, removed);
+    if (!neighbour) return;
+    const frame = window.requestAnimationFrame(() => setPageNumber(neighbour));
+    return () => window.cancelAnimationFrame(frame);
+  }, [effectivePageCount, pageNumber, removedKey]);
 
   const sendPresence = (update: Partial<Presence>, immediate = false) => {
     const previous = lastPresenceRef.current;
@@ -4701,6 +4826,7 @@ export default function TutoringBoard() {
     };
     setInkColor(textBox.color);
     setTextFontSize(textBox.fontSize);
+    setLineSpacing(textBox.lineSpacing ?? LINE_SPACING);
     setSelectedIds([textBox.id]);
     setEditingTextId(textBox.id);
   };
@@ -4739,7 +4865,7 @@ export default function TutoringBoard() {
     }
   };
 
-  const updateSelectedTextBoxes = (updates: Partial<Pick<TextBox, "color" | "fontSize" | "bold">>) => {
+  const updateSelectedTextBoxes = (updates: Partial<Pick<TextBox, "color" | "fontSize" | "bold" | "lineSpacing">>) => {
     const targetIds = new Set(
       textBoxesRef.current
         .filter(
@@ -4777,6 +4903,13 @@ export default function TutoringBoard() {
           TEXT_SIZE_MIN;
     setTextFontSize(next);
     updateSelectedTextBoxes({ fontSize: next });
+  };
+
+  const changeLineSpacing = (value: number) => {
+    if (!Number.isFinite(value)) return;
+    const next = Number(Math.min(LINE_SPACING_MAX, Math.max(LINE_SPACING_MIN, value)).toFixed(2));
+    setLineSpacing(next);
+    updateSelectedTextBoxes({ lineSpacing: next });
   };
 
   /** Replace a text box's text while editing, then put the caret back. */
@@ -4967,6 +5100,7 @@ export default function TutoringBoard() {
       height: lineHeight + 0.012,
       color: inkColor,
       fontSize: textFontSize,
+      ...(lineSpacing !== LINE_SPACING ? { lineSpacing } : {}),
       author: role,
     };
     pushHistory();
@@ -5944,10 +6078,31 @@ export default function TutoringBoard() {
     window.requestAnimationFrame(() => updatePage(pages));
   };
 
+  /** Delete the page in view. Its ink stays with it, so restoring brings everything back. */
+  const deletePage = () => {
+    setDeletePageOpen(false);
+    if (role !== "tutor" || shownPageCount <= 1 || removedPages.includes(pageNumber)) return;
+    const label = pageLabel(pageNumber);
+    setSelectedIds([]);
+    updatePaper({ removed: [...removedPages, pageNumber].sort((left, right) => left - right) });
+    updatePage(pageNumber);
+    setNotice(`Page ${label} deleted. Press the bin again to bring it back.`);
+  };
+
+  const restorePages = () => {
+    setDeletePageOpen(false);
+    if (role !== "tutor" || removedPages.length === 0) return;
+    const [first] = removedPages;
+    const count = removedPages.length;
+    updatePaper({ removed: undefined });
+    window.requestAnimationFrame(() => updatePage(first));
+    setNotice(count === 1 ? "The deleted page is back." : `${count} deleted pages are back.`);
+  };
+
   const bringStudentHere = () => {
     if (role !== "tutor") return;
     syncContextRef.current?.session.set("summon", { page: pageNumber, nonce: Date.now() });
-    setNotice(`Brought the student to page ${pageNumber}.`);
+    setNotice(`Brought the student to page ${pageLabel(pageNumber)}.`);
   };
 
   const inviteLinkFor = (target: "student" | "device") =>
@@ -6010,6 +6165,7 @@ export default function TutoringBoard() {
   const exportAnnotatedPdf = async (
     targetDocumentId = activeDocumentId,
     requestedName = "",
+    range: { from: number; to: number } = { from: 1, to: Infinity },
   ): Promise<boolean> => {
     if (pdfLoading) return false;
 
@@ -6019,6 +6175,13 @@ export default function TutoringBoard() {
     const targetKind = targetDocument?.kind ?? documentKind;
     const targetPdfFile = targetDocument?.file ?? (targetDocumentId === activeDocumentId ? pdfFile : null);
     const targetName = targetDocument?.name ?? documentName;
+    // Deleted pages are left out, and the range counts the pages that are left.
+    const targetRemoved = paperMeta[targetDocumentId]?.removed ?? [];
+    const isExported = (page: number) => {
+      if (targetRemoved.includes(page)) return false;
+      const label = page - targetRemoved.filter((removed) => removed < page).length;
+      return label >= range.from && label <= range.to;
+    };
 
     const drawAnnotations = (
       context: CanvasRenderingContext2D,
@@ -6054,7 +6217,7 @@ export default function TutoringBoard() {
     ) => {
       pageTextBoxes.forEach((textBox) => {
         const fontSize = Math.max(8, textBox.fontSize * width);
-        const lineHeight = fontSize * 1.25;
+        const lineHeight = fontSize * (textBox.lineSpacing ?? LINE_SPACING);
         // Mirror the on-screen box: padding is 0.5% / 0.8% of page width.
         const paddingX = 0.008 * width;
         const paddingY = 0.005 * width;
@@ -6122,7 +6285,8 @@ export default function TutoringBoard() {
           line.forEach((piece) => {
             context.font = font(piece.bold);
             context.fillStyle = piece.color;
-            context.fillText(piece.text, x, top + lineHeight / 2);
+            // The first line stays put whatever the spacing, as on screen.
+            context.fillText(piece.text, x, top + (fontSize * LINE_SPACING) / 2);
             x += context.measureText(piece.text).width;
           });
         });
@@ -6147,6 +6311,7 @@ export default function TutoringBoard() {
         try {
           for (let index = 0; index < targetDeck.slides.length; index += 1) {
             const currentPage = index + 1;
+            if (!isExported(currentPage)) continue;
             const { canvas, context } = await rasterizer.draw(index);
             const onPage = <T extends { documentId: string; page: number }>(item: T) =>
               item.documentId === targetDocumentId && item.page === currentPage;
@@ -6183,6 +6348,7 @@ export default function TutoringBoard() {
         const pdfDocument = await pdfjs.getDocument({ data }).promise;
 
         for (let currentPage = 1; currentPage <= pdfDocument.numPages; currentPage += 1) {
+          if (!isExported(currentPage)) continue;
           const page = await pdfDocument.getPage(currentPage);
           const pageSize = page.getViewport({ scale: 1 });
           const viewport = page.getViewport({ scale: 2.2 });
@@ -6260,6 +6426,7 @@ export default function TutoringBoard() {
         const paper = paperMeta[targetDocumentId] ?? { style: "plain", pages: 1 };
         const pageTotal = targetKind === "blank" ? paper.pages : 1;
         for (let currentPage = 1; currentPage <= pageTotal; currentPage += 1) {
+          if (!isExported(currentPage)) continue;
           const canvas = window.document.createElement("canvas");
           canvas.width = 1224;
           canvas.height = 1584;
@@ -6389,25 +6556,47 @@ export default function TutoringBoard() {
     if (document) setCloseDocumentId(documentId);
   };
 
+  /** Pages left in an open document, or null while its file has not been read yet. */
+  const pagesToExport = (document: OpenDocument | null) => {
+    if (!document) return null;
+    const paper = paperMeta[document.id];
+    const removed = paper?.removed?.length ?? 0;
+    if (document.kind === "blank") return Math.max(1, (paper?.pages ?? 1) - removed);
+    if (!document.document && !document.deck) return null;
+    return Math.max(1, document.pageCount - removed);
+  };
+
   const openExportDialog = (
     targetDocumentId = activeDocumentId,
     closeAfterSave = false,
   ) => {
     if (role !== "tutor") return;
+    const target = openDocumentsRef.current.find((document) => document.id === targetDocumentId) ?? null;
     setExportDocumentId(targetDocumentId);
-    setExportName("");
+    setExportName(plainFileName(target?.name ?? documentName));
+    setExportFrom("1");
+    setExportTo(String(pagesToExport(target) ?? ""));
     setExportCloseAfterSave(closeAfterSave);
     setCloseDocumentId(null);
   };
 
+  const exportTotal = pagesToExport(openDocuments.find((document) => document.id === exportDocumentId) ?? null);
+  const exportRange = (() => {
+    const from = exportFrom.trim() === "" ? 1 : Number(exportFrom);
+    const to = exportTo.trim() === "" ? exportTotal ?? Infinity : Number(exportTo);
+    if (!Number.isInteger(from) || from < 1 || to < from || !(Number.isInteger(to) || to === Infinity)) return null;
+    return exportTotal !== null && to > exportTotal ? null : { from, to };
+  })();
+  const exportsPart = exportRange !== null && (exportRange.from > 1 || exportRange.to < (exportTotal ?? Infinity));
+
   const confirmExport = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const targetDocumentId = exportDocumentId;
-    if (!targetDocumentId || exporting) return;
+    if (!targetDocumentId || exporting || !exportRange) return;
 
     setExporting(true);
     try {
-      const exported = await exportAnnotatedPdf(targetDocumentId, exportName);
+      const exported = await exportAnnotatedPdf(targetDocumentId, exportName, exportRange);
       if (exported && exportCloseAfterSave) removeDocument(targetDocumentId);
       if (exported) {
         setExportDocumentId(null);
@@ -6443,7 +6632,7 @@ export default function TutoringBoard() {
     };
     return { annotations: group(annotations), images: group(images), textBoxes: group(textBoxes) };
   }, [activeDocumentId, annotations, images, textBoxes]);
-  const pageEntries: RenderedPdfPage[] =
+  const allPages: RenderedPdfPage[] =
     (documentKind === "pdf" || documentKind === "slides") && pdfPagePreviews.length > 0
       ? pdfPagePreviews
       : Array.from({ length: documentKind === "blank" ? activePaper.pages : 1 }, (_, index) => ({
@@ -6452,6 +6641,7 @@ export default function TutoringBoard() {
           width: paperSize.width,
           height: paperSize.height,
         }));
+  const pageEntries = removedPages.length > 0 ? allPages.filter((entry) => !removedPages.includes(entry.page)) : allPages;
   // Slides are never zoom-followed: each person zooms freely, and only the
   // slide and its animation step follow the tutor.
   const isFollowing = role === "student" && studentViewMode === "follow" && documentKind !== "slides";
@@ -6557,24 +6747,36 @@ export default function TutoringBoard() {
         className="icon-button"
         type="button"
         aria-label="Previous page"
-        disabled={pageNumber === 1 || studentLocked}
+        disabled={pageLabel(pageNumber) <= 1 || studentLocked}
         onClick={() => updatePage(pageNumber - 1)}
       >
         <Icon name="chevron-left" />
       </button>
       <span className="page-count mono">
-        <strong>{pageNumber}</strong>
-        <span>/ {effectivePageCount}</span>
+        <strong>{pageLabel(pageNumber)}</strong>
+        <span>/ {shownPageCount}</span>
       </span>
       <button
         className="icon-button"
         type="button"
         aria-label="Next page"
-        disabled={pageNumber === effectivePageCount || studentLocked}
+        disabled={pageLabel(pageNumber) >= shownPageCount || studentLocked}
         onClick={() => updatePage(pageNumber + 1)}
       >
         <Icon name="chevron-right" />
       </button>
+      {role === "tutor" && documentKind !== "sample" ? (
+        <button
+          className="icon-button"
+          type="button"
+          aria-label="Delete this page"
+          title={removedPages.length > 0 ? "Delete this page, or bring deleted pages back" : "Delete this page"}
+          disabled={shownPageCount <= 1 && removedPages.length === 0}
+          onClick={() => setDeletePageOpen(true)}
+        >
+          <Icon name="trash" />
+        </button>
+      ) : null}
     </div>
   );
   const zoomControls = (
@@ -6745,9 +6947,9 @@ export default function TutoringBoard() {
                 <strong>{documentName}</strong>
                 <small>
                   {documentKind === "pdf"
-                    ? `${pageCount} ${pageCount === 1 ? "page" : "pages"}`
+                    ? `${shownPageCount} ${shownPageCount === 1 ? "page" : "pages"}`
                     : documentKind === "slides"
-                      ? `${pageCount} ${pageCount === 1 ? "slide" : "slides"}`
+                      ? `${shownPageCount} ${shownPageCount === 1 ? "slide" : "slides"}`
                     : documentKind === "blank"
                       ? "Blank notes page"
                       : "Starter worksheet"}
@@ -7247,6 +7449,48 @@ export default function TutoringBoard() {
                   </button>
                 </div>
               ) : null}
+              {textOptionsVisible ? (
+                <div className="text-size-control" role="group" aria-label="Line spacing" title="Line spacing">
+                  <button
+                    type="button"
+                    aria-label="Less line spacing"
+                    title="Lines closer together"
+                    disabled={!canEdit || lineSpacing <= LINE_SPACING_MIN}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => changeLineSpacing(lineSpacing - 0.05)}
+                  >
+                    ↕<span aria-hidden="true">−</span>
+                  </button>
+                  <input
+                    className="mono"
+                    inputMode="decimal"
+                    aria-label="Line spacing"
+                    title="Line spacing: type an exact value"
+                    disabled={!canEdit}
+                    value={lineSpacingDraft ?? lineSpacing.toFixed(2)}
+                    onFocus={(event) => event.currentTarget.select()}
+                    onChange={(event) => setLineSpacingDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") event.currentTarget.blur();
+                    }}
+                    onBlur={() => {
+                      const typed = Number((lineSpacingDraft ?? "").replace(",", "."));
+                      if (typed > 0) changeLineSpacing(typed);
+                      setLineSpacingDraft(null);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    aria-label="More line spacing"
+                    title="Lines further apart"
+                    disabled={!canEdit || lineSpacing >= LINE_SPACING_MAX}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => changeLineSpacing(lineSpacing + 0.05)}
+                  >
+                    ↕<span aria-hidden="true">+</span>
+                  </button>
+                </div>
+              ) : null}
               {visibleTool === "pen" || visibleTool === "highlighter" || visibleTool === "shape" || textOptionsVisible ? (
                 <div className="ink-options" aria-label="Ink colour">
                   {["#111111", "#0e8a5c", "#386b8c", "#d34e4e", "#d69a2d", "#242826"].map((color) => (
@@ -7326,12 +7570,12 @@ export default function TutoringBoard() {
           <div className="stage-row">
           {showThumbnails ? (
             <nav className="page-rail" aria-label="Pages">
-              {pdfPagePreviews.map((preview) => (
+              {pageEntries.map((preview) => (
                 <button
                   key={preview.page}
                   type="button"
                   className={`page-rail__item ${preview.page === pageNumber ? "page-rail__item--active" : ""}`}
-                  aria-label={`Go to page ${preview.page}`}
+                  aria-label={`Go to page ${pageLabel(preview.page)}`}
                   aria-current={preview.page === pageNumber ? "page" : undefined}
                   disabled={role === "student" && studentViewMode === "follow"}
                   onClick={() => updatePage(preview.page)}
@@ -7344,7 +7588,7 @@ export default function TutoringBoard() {
                     // eslint-disable-next-line @next/next/no-img-element
                     <img src={preview.thumb ?? preview.src} alt="" draggable={false} decoding="async" />
                   )}
-                  <span className="mono">{preview.page}</span>
+                  <span className="mono">{pageLabel(preview.page)}</span>
                 </button>
               ))}
             </nav>
@@ -7357,7 +7601,7 @@ export default function TutoringBoard() {
                 </button>
               ) : null}
               <span className="mono">
-                {pageNumber} / {pageCount}
+                {pageLabel(pageNumber)} / {shownPageCount}
                 {(() => {
                   const clicks = slideClicks(activeDeck.slides[pageNumber - 1] ?? activeDeck.slides[0]);
                   return clicks > 0 && Number.isFinite(shownSlideStep)
@@ -7424,7 +7668,7 @@ export default function TutoringBoard() {
                 const pageTextBoxes = pageItems.textBoxes.get(page.page) ?? [];
                 const aspect = page.height / page.width;
                 const near =
-                  Math.abs(page.page - (isFollowing ? followPage?.page ?? pageNumber : pageNumber)) <= PAGES_AROUND ||
+                  Math.abs(pageLabel(page.page) - pageLabel(isFollowing ? followPage?.page ?? pageNumber : pageNumber)) <= PAGES_AROUND ||
                   pageTextBoxes.some((textBox) => textBox.id === editingTextId);
                 // Far from view: keep its place, draw nothing.
                 if (!near) {
@@ -7472,7 +7716,7 @@ export default function TutoringBoard() {
                       <img
                         className="pdf-page-image"
                         src={page.src}
-                        alt={`PDF page ${page.page}`}
+                        alt={`PDF page ${pageLabel(page.page)}`}
                         draggable={false}
                         decoding="async"
                         style={page.thumb ? { background: `url(${page.thumb}) 0 0 / 100% 100% no-repeat` } : undefined}
@@ -7528,8 +7772,9 @@ export default function TutoringBoard() {
                             top: `${textBox.y * 100}%`,
                             width: `${textBox.width * 100}%`,
                             fontSize: `${textBox.fontSize * 100}cqw`,
+                            "--line-spacing": textBox.lineSpacing ?? LINE_SPACING,
                             pointerEvents: isInteractive ? "auto" : "none",
-                          }}
+                          } as CSSProperties}
                           title={isInteractive && !isEditing ? "Click to edit · drag to move" : undefined}
                           onPointerDown={(event) => {
                             if (isEditing) return;
@@ -7994,6 +8239,45 @@ export default function TutoringBoard() {
               </section>
             </div>
           ) : null}
+          {deletePageOpen && role === "tutor" ? (
+            <div className="modal-backdrop" role="presentation">
+              <section className="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="delete-page-title">
+                <span className="eyebrow">DELETE PAGE</span>
+                <h2 id="delete-page-title">
+                  Delete page {pageLabel(pageNumber)} of {shownPageCount}?
+                </h2>
+                {(() => {
+                  const thumb = pageEntries.find((entry) => entry.page === pageNumber)?.thumb;
+                  // eslint-disable-next-line @next/next/no-img-element
+                  return thumb ? <img className="delete-page__thumb" src={thumb} alt="" /> : null;
+                })()}
+                <p>
+                  {shownPageCount <= 1
+                    ? "This is the only page left, so it cannot be deleted."
+                    : "It goes for your student too, and is left out when you export. You can bring it back from here, with its ink."}
+                </p>
+                <div className="confirm-dialog__actions">
+                  {removedPages.length > 0 ? (
+                    <button className="toolbar-button" type="button" onClick={restorePages}>
+                      {removedPages.length === 1 ? "Bring back deleted page" : `Bring back ${removedPages.length} deleted pages`}
+                    </button>
+                  ) : null}
+                  <button className="toolbar-button" type="button" onClick={() => setDeletePageOpen(false)}>
+                    Cancel
+                  </button>
+                  <button
+                    className="toolbar-button toolbar-button--join"
+                    type="button"
+                    disabled={shownPageCount <= 1}
+                    onClick={deletePage}
+                  >
+                    <Icon name="trash" />
+                    Delete page
+                  </button>
+                </div>
+              </section>
+            </div>
+          ) : null}
           {documentPendingExport ? (
             <div className="modal-backdrop" role="presentation">
               <form
@@ -8011,20 +8295,53 @@ export default function TutoringBoard() {
                     : "Export the original PDF with all saved ink, images, and text placed on top."}
                 </p>
                 <label className="export-dialog__label" htmlFor="export-file-name">
-                  File name <span>(optional)</span>
+                  File name
                 </label>
                 <input
                   id="export-file-name"
                   className="export-dialog__input"
                   value={exportName}
                   onChange={(event) => setExportName(event.target.value)}
-                  placeholder={getExportFileName("", documentPendingExport.name)}
+                  onFocus={(event) => {
+                    // Ready to add to the end, such as a student's name.
+                    const end = event.currentTarget.value.length;
+                    event.currentTarget.setSelectionRange(end, end);
+                  }}
+                  placeholder={plainFileName(documentPendingExport.name)}
                   autoFocus
                   autoComplete="off"
                 />
-                <p className="confirm-dialog__hint">
-                  Leave blank to use {getExportFileName("", documentPendingExport.name)}.
-                </p>
+                <div className="export-dialog__pages" role="group" aria-label="Pages to export">
+                  <span className="export-dialog__label">Pages</span>
+                  <input
+                    className="export-dialog__input"
+                    inputMode="numeric"
+                    aria-label="First page"
+                    value={exportFrom}
+                    onFocus={(event) => event.currentTarget.select()}
+                    onChange={(event) => setExportFrom(event.target.value)}
+                  />
+                  <span>to</span>
+                  <input
+                    className="export-dialog__input"
+                    inputMode="numeric"
+                    aria-label="Last page"
+                    placeholder="end"
+                    value={exportTo}
+                    onFocus={(event) => event.currentTarget.select()}
+                    onChange={(event) => setExportTo(event.target.value)}
+                  />
+                  {exportTotal !== null ? <span>of {exportTotal}</span> : null}
+                </div>
+                {!exportRange ? (
+                  <p className="confirm-dialog__hint" role="alert">
+                    {exportTotal !== null ? `Choose pages between 1 and ${exportTotal}.` : "Choose a first and last page."}
+                  </p>
+                ) : exportCloseAfterSave && exportsPart ? (
+                  <p className="confirm-dialog__hint">
+                    Only these pages are kept. Closing the document removes the rest and their ink.
+                  </p>
+                ) : null}
                 <div className="confirm-dialog__actions">
                   <button
                     className="toolbar-button"
@@ -8038,7 +8355,7 @@ export default function TutoringBoard() {
                   >
                     Cancel
                   </button>
-                  <button className="toolbar-button toolbar-button--join" type="submit" disabled={exporting || pdfLoading}>
+                  <button className="toolbar-button toolbar-button--join" type="submit" disabled={exporting || pdfLoading || !exportRange}>
                     <Icon name="download" />
                     {exporting
                       ? "Exporting…"
